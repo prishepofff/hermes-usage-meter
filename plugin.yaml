@@ -1,5 +1,5 @@
 name: usage-meter
-version: "0.3.0"
+version: "0.3.1"
 description: Лимиты подписок (Claude/ChatGPT/…), токены и рубли по API, защита от перерасхода, уведомления. Виджет в панели и полная статистика (сессия / 5ч / день / неделя / месяц, субагенты).
 author: djn
 provides_hooks:

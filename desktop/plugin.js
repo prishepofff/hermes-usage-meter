@@ -17,7 +17,7 @@ const C = {
   text4: 'var(--ui-text-quaternary)',
   line: 'var(--ui-stroke-secondary)',
   accent: 'var(--ui-accent)',
-  warn: 'var(--ui-warning, orange)',
+  warn: '#f5c518',
   bad: 'var(--ui-danger, tomato)'
 }
 
@@ -52,6 +52,16 @@ function clock(ts) {
   return today ? t : d.toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' }) + ' ' + t
 }
 const barColor = p => (p >= 85 ? C.bad : p >= 60 ? C.warn : C.accent)
+// Недельный лимит: жёлтый > 50%; красный > 75%, если до сброса больше 2 суток (иначе лимит скоро обновится — жёлтый)
+const isWeek = w => /week/i.test(w?.label || '')
+function weekColor(w) {
+  const p = w?.used_percent || 0
+  const left = w?.resets_at ? w.resets_at - Date.now() / 1000 : 0
+  if (p > 75 && left > 2 * 86400) return C.bad
+  if (p > 50) return C.warn
+  return null
+}
+const winColor = w => (isWeek(w) ? weekColor(w) || C.accent : barColor(w?.used_percent || 0))
 function winName(label) {
   const l = (label || '').toLowerCase()
   if (l.includes('week')) return l.includes('opus') || l.includes('sonnet') ? 'Неделя · ' + label.replace(/.*(opus|sonnet).*/i, '$1') : 'Недельный лимит'
@@ -130,7 +140,7 @@ function LimitCards({ limits, stats, compact }) {
             h('div', { style: { display: 'flex', justifyContent: 'space-between', fontSize: 12 } },
               h('span', { style: { color: C.text2 } }, winName(w.label)),
               h('span', { style: { fontWeight: 600 } }, w.used_percent == null ? '—' : Math.round(w.used_percent) + '%')),
-            h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } }, h(Bar, { value: w.used_percent })),
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } }, h(Bar, { value: w.used_percent, color: winColor(w) })),
             h('div', { style: muted() }, w.resets_at
               ? `сброс через ${dur(w.resets_at - Date.now() / 1000)} · ${clock(w.resets_at)}`
               : (w.detail || '')),
@@ -206,6 +216,13 @@ function Pane({ ctx }) {
 }
 
 // ---------- статус-бар ----------
+// Цвет по недельному лимиту; если недельного окна нет — по единственному окну, без правила «2 суток»
+function chipColor(wins, wk) {
+  if (wk) return weekColor(wk) || C.text2
+  const p = Math.max(...wins.map(w => w.used_percent || 0))
+  return p > 75 ? C.bad : p > 50 ? C.warn : C.text2
+}
+
 function Chip({ ctx }) {
   const limits = useLimits(ctx)
   const day = useStats(ctx, 'day', '')
@@ -241,9 +258,8 @@ function Chip({ ctx }) {
     if (e.kind === 'subscription' && wins.length) {
       const five = wins.find(w => /session/i.test(w.label)) || wins[0]
       const wk = wins.find(w => /week/i.test(w.label))
-      const worst = Math.max(...wins.map(w => w.used_percent || 0))
       const risky = (limits.data?.forecast || []).some(f => f.provider === e.provider && f.run_out_before_reset)
-      parts.push({ text: `${short_} ${Math.round(five.used_percent)}%` + (wk ? `·${Math.round(wk.used_percent)}%` : '') + (risky ? ' ⚠' : ''), color: risky ? C.bad : barColor(worst) })
+      parts.push({ text: `${short_} ${Math.round(five.used_percent)}%` + (wk ? `·${Math.round(wk.used_percent)}%` : '') + (risky ? ' ⚠' : ''), color: chipColor(wins, wk) })
       tip.push(`${e.label}: ` + wins.map(w => `${winName(w.label)} ${Math.round(w.used_percent)}% (сброс ${dur(w.resets_at - Date.now() / 1000)})`).join('; '))
     } else if (e.kind !== 'subscription') {
       const st = day.data?.providers?.find(p => p.provider === e.provider)
