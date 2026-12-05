@@ -10,7 +10,7 @@ hermes plugins install prishepofff/hermes-usage-meter --enable
 ```
 Затем перезапустить Hermes. Обновления: `hermes plugins check-updates` и `hermes plugins update usage-meter`;
 автоматически — `hermes plugins auto-update on`.
-Если приложение на другом компьютере, чем Hermes, файл `desktop/plugin.js` нужно положить туда вручную (см. шаг 4 ниже).
+Если приложение на другом компьютере, чем Hermes, файл `desktop/plugin.js` нужно положить туда вручную (см. шаг 4 ниже: ставится из Git кнопкой Install from Git → Desktop).
 
 ## Установка вручную (из архива)
 
@@ -36,9 +36,12 @@ hermes plugins enable usage-meter
 «Usage Meter» (если не видно — Rescan или Ctrl+K → Reload desktop plugins).
 
 ### 4. Только если приложение на другом компьютере
-Скопировать файл `desktop/plugin.js` на компьютер с приложением в
-`~/.hermes/desktop-plugins/usage-meter/plugin.js` (имя папки именно `usage-meter`), затем Ctrl+K →
-**Reload desktop plugins** и включить «Usage Meter» в Capabilities → Plugins.
+Серверную часть вы уже поставили на сервере. Клиентскую половину тоже можно поставить из Git, без копирования файлов:
+в приложении **Capabilities → Plugins → Install from Git**, указать `prishepofff/hermes-usage-meter`, поставить
+галочку **Desktop** (на сервер при этом ничего не ставится повторно) и включить «Usage Meter». Обновления клиентской части
+приходят так же, как для остальных Git-плагинов (кнопка обновления / Rescan).
+Запасной вариант вручную: скопировать `desktop/plugin.js` в `~/.hermes/desktop-plugins/usage-meter/plugin.js` на компьютере
+с приложением и нажать Ctrl+K → **Reload desktop plugins**.
 
 ### Проверка
 - В статус-баре справа появилась строка вида `Claude 9%·80%  ChatGPT 0%·23%`.
