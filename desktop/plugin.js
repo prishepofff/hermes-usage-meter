@@ -1,0 +1,584 @@
+// usage-meter — десктопная часть: статус-бар, компактная панель, страница «Расход».
+// Данные берёт у бэкенда плагина (/api/plugins/usage-meter/*). Без сборки, только createElement.
+import { host, useQuery, useValue, ROUTES_AREA, SIDEBAR_NAV_AREA, PALETTE_AREA, STATUSBAR_AREAS } from '@hermes/plugin-sdk'
+import { createElement as h, useState, useMemo, useEffect, Fragment } from 'react'
+
+const ID = 'usage-meter'
+const RANGES = [
+  ['session', 'Сессия'],
+  ['5h', '5 часов'],
+  ['day', 'Сегодня'],
+  ['week', '7 дней'],
+  ['month', '30 дней']
+]
+const C = {
+  text2: 'var(--ui-text-secondary)',
+  text3: 'var(--ui-text-tertiary)',
+  text4: 'var(--ui-text-quaternary)',
+  line: 'var(--ui-stroke-secondary)',
+  accent: 'var(--ui-accent)',
+  warn: 'var(--ui-warning, orange)',
+  bad: 'var(--ui-danger, tomato)'
+}
+
+// ---------- форматирование ----------
+const nf = new Intl.NumberFormat('ru-RU')
+const full = n => nf.format(Math.round(n || 0))
+function short(n) {
+  n = n || 0
+  if (n >= 1e9) return (n / 1e9).toFixed(2) + ' млрд'
+  if (n >= 1e6) return (n / 1e6).toFixed(n >= 1e8 ? 0 : n >= 1e7 ? 1 : 2) + ' млн'
+  if (n >= 1e3) return (n / 1e3).toFixed(n >= 1e5 ? 0 : 1) + ' тыс'
+  return String(Math.round(n))
+}
+const pct = (v, d = 0) => (v == null ? '—' : v.toFixed(v < 10 && d === 0 ? 1 : d) + '%')
+function rub(v) {
+  v = v || 0
+  return (v < 10 ? v.toFixed(2) : v < 1000 ? v.toFixed(1) : full(v)) + ' ₽'
+}
+function dur(sec) {
+  if (sec == null) return '—'
+  if (sec <= 0) return 'сейчас'
+  const m = Math.floor(sec / 60), hh = Math.floor(m / 60), d = Math.floor(hh / 24)
+  if (d >= 1) return `${d} д ${hh % 24} ч`
+  if (hh >= 1) return `${hh} ч ${String(m % 60).padStart(2, '0')} м`
+  return `${m} м`
+}
+function clock(ts) {
+  if (!ts) return ''
+  const d = new Date(ts * 1000)
+  const t = d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })
+  const today = new Date().toDateString() === d.toDateString()
+  return today ? t : d.toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' }) + ' ' + t
+}
+const barColor = p => (p >= 85 ? C.bad : p >= 60 ? C.warn : C.accent)
+function winName(label) {
+  const l = (label || '').toLowerCase()
+  if (l.includes('week')) return l.includes('opus') || l.includes('sonnet') ? 'Неделя · ' + label.replace(/.*(opus|sonnet).*/i, '$1') : 'Недельный лимит'
+  if (l.includes('session')) return '5-часовой лимит'
+  return label
+}
+function provColor(name) {
+  let x = 0
+  for (const ch of name || '') x = (x * 31 + ch.charCodeAt(0)) % 360
+  return `hsl(${x} 55% 55%)`
+}
+
+// ---------- мелкие компоненты ----------
+const box = (extra = {}) => ({ border: `1px solid ${C.line}`, borderRadius: 8, padding: '10px 12px', ...extra })
+const muted = (extra = {}) => ({ color: C.text3, fontSize: 11, ...extra })
+
+function Bar({ value, color }) {
+  const v = Math.max(0, Math.min(100, value || 0))
+  return h('div', { style: { height: 6, borderRadius: 3, background: C.line, overflow: 'hidden', flex: 1 } },
+    h('div', { style: { width: v + '%', height: '100%', background: color || barColor(v), transition: 'width .3s' } }))
+}
+
+function Tabs({ value, onChange, items, disabled }) {
+  return h('div', { style: { display: 'inline-flex', gap: 2, border: `1px solid ${C.line}`, borderRadius: 8, padding: 2 } },
+    items.map(([k, label]) =>
+      h('button', {
+        key: k, type: 'button', disabled: disabled && disabled[k], onClick: () => onChange(k),
+        style: {
+          padding: '3px 10px', fontSize: 12, borderRadius: 6, border: 0, cursor: disabled && disabled[k] ? 'not-allowed' : 'pointer',
+          background: value === k ? C.accent : 'transparent', color: value === k ? 'var(--ui-accent-foreground, white)' : C.text2,
+          opacity: disabled && disabled[k] ? 0.4 : 1
+        }
+      }, label)))
+}
+
+function Stat({ label, value, sub }) {
+  return h('div', { style: box({ minWidth: 120, flex: '1 1 130px' }) },
+    h('div', { style: muted() }, label),
+    h('div', { style: { fontSize: 18, fontWeight: 600 } }, value),
+    sub ? h('div', { style: muted() }, sub) : null)
+}
+
+// ---------- данные ----------
+function useLimits(ctx) {
+  return useQuery({
+    queryKey: [ID, 'limits'], queryFn: () => ctx.rest('/limits'),
+    refetchInterval: 60000, retry: 1, staleTime: 30000
+  })
+}
+function useStats(ctx, range, sid) {
+  return useQuery({
+    queryKey: [ID, 'stats', range, range === 'session' ? sid : ''],
+    enabled: range !== 'session' || Boolean(sid),
+    queryFn: () => ctx.rest(`/stats?range=${range}` + (range === 'session' ? '&session_id=' + encodeURIComponent(sid) : '')),
+    refetchInterval: range === 'session' || range === '5h' ? 20000 : 60000, retry: 1, staleTime: 10000
+  })
+}
+
+// ---------- карточки лимитов ----------
+function LimitCards({ limits, stats, compact }) {
+  const provs = limits?.providers ?? []
+  const statBy = {}
+  for (const p of stats?.providers ?? []) statBy[p.provider] = p
+  if (!provs.length) return h('div', { style: muted() }, 'Провайдеры не найдены')
+  return h('div', { style: { display: 'flex', flexDirection: compact ? 'column' : 'row', flexWrap: 'wrap', gap: 8 } },
+    provs.map(e => {
+      const snap = e.snapshot
+      const wins = snap?.windows ?? []
+      const st = statBy[e.provider]
+      return h('div', { key: e.provider, style: box({ flex: compact ? undefined : '1 1 280px', minWidth: compact ? 0 : 260 }) },
+        h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: 6 } },
+          h('strong', { style: { fontSize: 13 } }, e.label),
+          h('span', { style: muted() }, (e.kind === 'subscription' ? (snap?.plan ? 'подписка · ' + snap.plan : 'подписка') : 'API · оплата по факту') + (e.stale && snap ? ' · данные от ' + clock(snap.fetched_at) : ''))),
+        wins.map((w, i) =>
+          h('div', { key: i, style: { marginBottom: 6 } },
+            h('div', { style: { display: 'flex', justifyContent: 'space-between', fontSize: 12 } },
+              h('span', { style: { color: C.text2 } }, winName(w.label)),
+              h('span', { style: { fontWeight: 600 } }, w.used_percent == null ? '—' : Math.round(w.used_percent) + '%')),
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } }, h(Bar, { value: w.used_percent })),
+            h('div', { style: muted() }, w.resets_at
+              ? `сброс через ${dur(w.resets_at - Date.now() / 1000)} · ${clock(w.resets_at)}`
+              : (w.detail || '')),
+            forecastLine(limits, e.provider, w))),
+        e.kind !== 'subscription' && e.balance?.infos?.length
+          ? h('div', { style: { fontSize: 12, marginBottom: 4 } }, 'Баланс: ',
+            e.balance.infos.map((b, i) => h('strong', { key: i }, `${b.amount} ${b.currency}` + (b.rub ? ` (≈${rub(b.rub)})` : ''))))
+          : null,
+        !wins.length && e.kind === 'subscription' ? h('div', { style: muted() }, snap?.unavailable_reason || 'нет данных о лимитах') : null,
+        e.kind !== 'subscription' && st
+          ? h('div', { style: { fontSize: 12, color: C.text2 } }, `${statLabel(stats)}: `, h('strong', null, rub(st.rub)), ` · ${short(st.tokens.total)} ток.`)
+          : null,
+        e.kind === 'subscription' && st
+          ? h('div', { style: muted() }, `${statLabel(stats)}: ${short(st.tokens.total)} ток.` +
+            (st.pct_5h != null ? ` · ≈${pct(st.pct_5h, 0)} от 5ч-лимита` : ''))
+          : null,
+        snap?.details?.length && !compact ? h('div', { style: muted({ marginTop: 4 }) }, snap.details.join(' · ')) : null)
+    }))
+}
+function forecastLine(limits, provider, w) {
+  const f = (limits.forecast || []).find(x => x.provider === provider && x.window === w.label)
+  if (!f || !f.reliable) return f ? h('div', { style: muted() }, 'прогноз: мало данных') : null
+  if (f.run_out_before_reset) {
+    return h('div', { style: { fontSize: 11, color: C.bad } },
+      `⚠ при темпе ${f.rate_per_hour.toFixed(1)}%/ч кончится через ${dur(f.eta_seconds)} — раньше сброса`)
+  }
+  return h('div', { style: muted() }, `темп ${f.rate_per_hour.toFixed(1)}%/ч · к сбросу ≈${Math.min(100, Math.round(f.projected_at_reset))}% — хватит`)
+}
+
+function Budgets({ limits }) {
+  const b = limits?.budgets || {}
+  const keys = Object.keys(b)
+  if (!keys.length) return null
+  return h('div', { style: box() },
+    h('div', { style: muted() }, 'Бюджет API'),
+    keys.map(k => h('div', { key: k, style: { marginTop: 4 } },
+      h('div', { style: { display: 'flex', justifyContent: 'space-between', fontSize: 12 } },
+        h('span', null, k === 'day_rub' ? 'На день' : 'На месяц'),
+        h('strong', null, `${rub(b[k].spent)} из ${full(b[k].limit)} ₽`)),
+      h(Bar, { value: b[k].percent }))))
+}
+
+function Alerts({ limits }) {
+  const list = limits?.alerts || []
+  if (!list.length) return null
+  return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+    list.map(a => h('div', { key: a.id, style: { fontSize: 12, padding: '6px 10px', borderRadius: 6,
+      border: `1px solid ${a.level === 'crit' ? C.bad : C.warn}`, color: a.level === 'crit' ? C.bad : C.warn } }, (a.level === 'crit' ? '⛔ ' : '⚠ ') + a.text)))
+}
+
+const statLabel = s => ({ session: 'Сессия', '5h': 'За 5 ч', day: 'Сегодня', week: 'За 7 дн', month: 'За 30 дн' }[s?.range] || '')
+
+// ---------- панель ----------
+function Pane({ ctx }) {
+  const sid = useValue(host.state.focusedStoredSessionId)
+  const limits = useLimits(ctx)
+  const day = useStats(ctx, 'day', '')
+  const ses = useStats(ctx, 'session', sid)
+  return h('section', { style: { padding: 12, overflow: 'auto', display: 'flex', flexDirection: 'column', gap: 10, fontSize: 12, color: C.text2 } },
+    h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' } },
+      h('strong', { style: { fontSize: 13 } }, 'Лимиты и расход'),
+      h('button', { type: 'button', onClick: () => host.navigate('/usage'), style: { fontSize: 11, background: 'none', border: 0, color: C.accent, cursor: 'pointer' } }, 'Подробнее →')),
+    limits.isError ? h('div', { style: { color: C.bad } }, 'Бэкенд плагина недоступен. Добавьте usage-meter в plugins.enabled и перезапустите Hermes.')
+      : limits.isPending ? h('div', { style: muted() }, 'Загрузка…')
+        : h(Fragment, null, h(GuardBar, { ctx, limits: limits.data, onChange: () => limits.refetch() }), h(Alerts, { limits: limits.data }), h(LimitCards, { limits: limits.data, stats: day.data, compact: true }), h(Budgets, { limits: limits.data })),
+    sid && ses.data ? h('div', { style: box() },
+      h('div', { style: muted() }, 'Эта сессия (с субагентами)'),
+      h('div', { style: { fontSize: 15, fontWeight: 600 } }, full(ses.data.totals.tokens.total) + ' токенов'),
+      h('div', { style: muted() }, `вх ${short(ses.data.totals.tokens.input)} · вых ${short(ses.data.totals.tokens.output)} · кэш ${short(ses.data.totals.tokens.cache_read + ses.data.totals.tokens.cache_write)}`),
+      h('div', { style: muted() }, `запросов ${ses.data.totals.calls}` + (ses.data.totals.api_rub ? ` · API ${rub(ses.data.totals.api_rub)}` : '')),
+      ses.data.providers.filter(p => p.kind === 'subscription' && p.pct_5h != null).map(p =>
+        h('div', { key: p.provider, style: muted() }, `${p.label}: ≈${pct(p.pct_5h)} от 5ч-лимита`))) : null)
+}
+
+// ---------- статус-бар ----------
+function Chip({ ctx }) {
+  const limits = useLimits(ctx)
+  const day = useStats(ctx, 'day', '')
+  const parts = []
+  const tip = []
+  const alertsKey = (limits.data?.alerts || []).map(a => a.id).join('|') + '#' + (limits.data?.guard?.violations || []).map(v => v.rule).join('|') + (limits.data?.guard?.snoozed ? 's' : '')
+  useEffect(() => {
+    const seen = ctx.storage.get('notified', {})
+    const now = Date.now()
+    const ch = limits.data?.settings?.alerts?.channels || {}
+    const cool = (limits.data?.settings?.alerts?.cooldown_hours ?? 6) * 3600 * 1000
+    let changed = false
+    for (const a of limits.data?.alerts || []) {
+      if (seen[a.id] && now - seen[a.id] < cool) continue
+      seen[a.id] = now
+      changed = true
+      if (ch.toast !== false) host.notify({ kind: a.level === 'crit' ? 'error' : 'warning', title: 'Лимиты', message: a.text })
+      if (ch.os) { try { ctx.os.notify({ title: 'Hermes · лимиты', body: a.text }) } catch (e) { /* нет разрешения */ } }
+    }
+    for (const v of limits.data?.guard?.violations || []) {
+      const id = 'guard|' + v.rule + '|' + v.provider
+      if (limits.data.guard.snoozed || (seen[id] && now - seen[id] < cool)) continue
+      seen[id] = now
+      changed = true
+      if (ch.toast !== false) host.notify({ kind: 'error', title: 'Защита от перерасхода', message: v.text })
+      if (ch.os) { try { ctx.os.notify({ title: 'Hermes · защита', body: v.text }) } catch (e) { /* нет разрешения */ } }
+    }
+    if (changed) ctx.storage.set('notified', seen)
+  }, [alertsKey])
+  for (const e of limits.data?.providers ?? []) {
+    const short_ = (e.label || e.provider).split(' ')[0].slice(0, 8)
+    const wins = e.snapshot?.windows ?? []
+    if (e.kind === 'subscription' && wins.length) {
+      const five = wins.find(w => /session/i.test(w.label)) || wins[0]
+      const wk = wins.find(w => /week/i.test(w.label))
+      const worst = Math.max(...wins.map(w => w.used_percent || 0))
+      const risky = (limits.data?.forecast || []).some(f => f.provider === e.provider && f.run_out_before_reset)
+      parts.push({ text: `${short_} ${Math.round(five.used_percent)}%` + (wk ? `·${Math.round(wk.used_percent)}%` : '') + (risky ? ' ⚠' : ''), color: risky ? C.bad : barColor(worst) })
+      tip.push(`${e.label}: ` + wins.map(w => `${winName(w.label)} ${Math.round(w.used_percent)}% (сброс ${dur(w.resets_at - Date.now() / 1000)})`).join('; '))
+    } else if (e.kind !== 'subscription') {
+      const st = day.data?.providers?.find(p => p.provider === e.provider)
+      const r_ = st ? st.rub : 0
+      parts.push({ text: `${short_} ${rub(r_)}`, color: C.text2 })
+      tip.push(`${e.label}: сегодня ${rub(r_)}, ${full(st ? st.tokens.total : 0)} токенов`)
+    }
+  }
+  const gd = limits.data?.guard
+  if (gd && gd.mode !== 'off') parts.push({ text: gd.snoozed ? '🛡⏸' : gd.violations?.length ? '🛡⛔' : '🛡', color: gd.violations?.length && !gd.snoozed ? C.bad : C.text3 })
+  if (limits.isError) return h('span', { style: { fontSize: 11, color: C.text4, padding: '0 6px' } }, 'usage: н/д')
+  if (!parts.length) return null
+  return h('button', {
+    type: 'button', title: tip.join('\n') + '\n(клик — полная статистика)', onClick: () => host.navigate('/usage'),
+    style: { display: 'inline-flex', gap: 8, fontSize: 11, padding: '0 6px', background: 'none', border: 0, cursor: 'pointer', color: C.text2 }
+  }, parts.map((p, i) => h('span', { key: i, style: { color: p.color } }, p.text)))
+}
+
+// ---------- график ----------
+function Timeline({ data, metric }) {
+  const buckets = data?.buckets ?? []
+  const provs = useMemo(() => {
+    const s = new Set()
+    buckets.forEach(b => Object.keys(b.by_provider).forEach(k => s.add(k)))
+    return [...s]
+  }, [data])
+  if (!buckets.length) return h('div', { style: muted() }, 'Нет данных')
+  const val = (b, p) => (b.by_provider[p] ? b.by_provider[p][metric] : 0)
+  const tot = b => provs.reduce((a, p) => a + val(b, p), 0)
+  const max = Math.max(1, ...buckets.map(tot))
+  const W = 900, H = 150, pad = 4
+  const bw = (W - pad * 2) / buckets.length
+  const step = data.step
+  const lab = t => {
+    const d = new Date(t * 1000)
+    return step >= 86400 ? d.toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' }) : d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })
+  }
+  const every = Math.max(1, Math.ceil(buckets.length / 10))
+  return h('div', null,
+    h('svg', { viewBox: `0 0 ${W} ${H + 18}`, style: { width: '100%', height: 'auto' }, preserveAspectRatio: 'none' },
+      buckets.map((b, i) => {
+        let y = H
+        const x = pad + i * bw
+        return h('g', { key: i },
+          h('title', null, `${lab(b.t)}: ${metric === 'tokens' ? full(tot(b)) + ' ток.' : rub(tot(b))}`),
+          provs.map(p => {
+            const v = val(b, p)
+            const hh = (v / max) * (H - 4)
+            y -= hh
+            return hh > 0 ? h('rect', { key: p, x: x + 1, y, width: Math.max(1, bw - 2), height: hh, fill: provColor(p) }) : null
+          }),
+          i % every === 0 ? h('text', { x: x, y: H + 13, fontSize: 10, fill: 'currentColor', opacity: 0.55 }, lab(b.t)) : null)
+      })),
+    h('div', { style: { display: 'flex', gap: 10, flexWrap: 'wrap', marginTop: 4 } },
+      provs.map(p => h('span', { key: p, style: { ...muted(), display: 'inline-flex', alignItems: 'center', gap: 4 } },
+        h('i', { style: { width: 8, height: 8, borderRadius: 2, background: provColor(p), display: 'inline-block' } }), p))))
+}
+
+// ---------- таблицы ----------
+const TH = { textAlign: 'right', padding: '4px 8px', fontWeight: 500, color: C.text3, fontSize: 11, whiteSpace: 'nowrap', borderBottom: `1px solid ${C.line}` }
+const TD = { textAlign: 'right', padding: '4px 8px', fontSize: 12, whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }
+const TL = { textAlign: 'left' }
+
+function costCell(kind, g) {
+  if (kind === 'subscription') {
+    const a = g.pct_5h, w = g.pct_week
+    return h('span', { title: `≈ ${g.usd ? '$' + g.usd.toFixed(2) : '—'} по тарифам API` }, a != null || w != null
+      ? `≈${a != null ? pct(a) + ' 5ч' : ''}${a != null && w != null ? ' · ' : ''}${w != null ? pct(w) + ' нед' : ''}` : '—')
+  }
+  return rub(g.rub)
+}
+
+function TokCells(t) {
+  return [t.total, t.input, t.output, t.cache_read, t.cache_write, t.reasoning].map((v, i) =>
+    h('td', { key: i, style: { ...TD, fontWeight: i === 0 ? 600 : 400 }, title: full(v) }, full(v)))
+}
+const TOKH = ['Всего', 'Вход', 'Выход', 'Кэш: чтение', 'Кэш: запись', 'Reasoning']
+
+function ProviderTable({ stats }) {
+  const [open, setOpen] = useState({})
+  return h('div', { style: { overflowX: 'auto' } }, h('table', { style: { borderCollapse: 'collapse', width: '100%' } },
+    h('thead', null, h('tr', null, h('th', { style: { ...TH, ...TL } }, 'Провайдер'),
+      TOKH.map(x => h('th', { key: x, style: TH }, x)), h('th', { style: TH }, 'Запросов'),
+      h('th', { style: TH }, 'Стоимость / доля лимита'))),
+    h('tbody', null, stats.providers.map(p => {
+      const rows = [
+        h('tr', { key: p.provider, style: { cursor: 'pointer', borderTop: `1px solid ${C.line}` }, onClick: () => setOpen({ ...open, [p.provider]: !open[p.provider] }) },
+          h('td', { style: { ...TD, ...TL, fontWeight: 600 } }, (open[p.provider] ? '▾ ' : '▸ ') + p.label,
+            h('span', { style: muted({ marginLeft: 6 }) }, p.kind === 'subscription' ? 'подписка' : 'API')),
+          TokCells(p.tokens), h('td', { style: TD }, full(p.calls)), h('td', { style: { ...TD, fontWeight: 600 } }, costCell(p.kind, p)))
+      ]
+      if (open[p.provider]) {
+        for (const [name, g] of [['основной агент', p.main], ['субагенты', p.sub]]) {
+          if (g.tokens.total) rows.push(h('tr', { key: p.provider + name, style: { color: C.text2 } },
+            h('td', { style: { ...TD, ...TL, paddingLeft: 24 } }, '↳ ' + name), TokCells(g.tokens),
+            h('td', { style: TD }, full(g.calls)), h('td', { style: TD }, costCell(p.kind, g))))
+        }
+        for (const m of p.models) rows.push(h('tr', { key: p.provider + m.model, style: { color: C.text3 } },
+          h('td', { style: { ...TD, ...TL, paddingLeft: 24 } }, '· ' + m.model), TokCells(m.tokens),
+          h('td', { style: TD }, full(m.calls)),
+          h('td', { style: TD }, p.kind === 'subscription' ? (m.usd ? '≈$' + m.usd.toFixed(2) + ' API' : '') : (m.unpriced ? 'цена неизвестна' : rub(m.rub)))))
+      }
+      return h(Fragment, { key: p.provider }, rows)
+    }))))
+}
+
+function SessionTable({ stats }) {
+  const [flt, setFlt] = useState('all')
+  const [limit, setLimit] = useState(25)
+  const list = stats.sessions.filter(s => flt === 'all' || (flt === 'sub') === s.is_subagent)
+  return h('div', null,
+    h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6 } },
+      h(Tabs, { value: flt, onChange: setFlt, items: [['all', 'Все'], ['main', 'Основные'], ['sub', 'Субагенты']] }),
+      h('span', { style: muted() }, `${list.length} шт.`)),
+    h('div', { style: { overflowX: 'auto' } }, h('table', { style: { borderCollapse: 'collapse', width: '100%' } },
+      h('thead', null, h('tr', null, h('th', { style: { ...TH, ...TL } }, 'Сессия / субагент'), h('th', { style: { ...TH, ...TL } }, 'Модель'),
+        TOKH.map(x => h('th', { key: x, style: TH }, x)), h('th', { style: TH }, 'Запр.'), h('th', { style: TH }, 'Расход'),
+        h('th', { style: TH }, 'Последняя активность'))),
+      h('tbody', null, list.slice(0, limit).map(s => {
+        const kind = stats.providers.find(p => p.provider === s.provider)?.kind
+        return h('tr', { key: s.id, style: { borderTop: `1px solid ${C.line}` }, title: s.id },
+          h('td', { style: { ...TD, ...TL, maxWidth: 280, overflow: 'hidden', textOverflow: 'ellipsis' } },
+            s.is_subagent ? h('span', { style: muted({ marginRight: 4 }) }, '🤖' + (s.subagent_id ? ' ' + s.subagent_id : '')) : h('span', { style: muted({ marginRight: 4 }) }, `[${s.source}]`),
+            s.title, s.approx ? h('span', { style: muted(), title: 'часть данных получена из итогов сессии (оценка по времени)' }, ' ≈') : null),
+          h('td', { style: { ...TD, ...TL, color: C.text3 } }, s.model || ''),
+          TokCells(s.tokens), h('td', { style: TD }, full(s.calls)),
+          h('td', { style: TD }, costCell(kind, s)), h('td', { style: { ...TD, color: C.text3 } }, clock(s.last_activity_at)))
+      })))),
+    list.length > limit ? h('button', { type: 'button', onClick: () => setLimit(limit + 50), style: { marginTop: 6, fontSize: 12, background: 'none', border: 0, color: C.accent, cursor: 'pointer' } }, `Показать ещё (${list.length - limit})`) : null)
+}
+
+function delta(cur, prev, money) {
+  if (prev == null || prev === 0) return null
+  const d = (cur / prev - 1) * 100
+  return `${d >= 0 ? '▲' : '▼'} ${Math.abs(d).toFixed(0)}% к прошлому периоду (${money ? rub(prev) : short(prev)})`
+}
+
+function download(name, mime, content) {
+  const url = URL.createObjectURL(new Blob([content], { type: mime + ';charset=utf-8' }))
+  const a = document.createElement('a')
+  a.href = url; a.download = name
+  document.body.appendChild(a); a.click(); a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 2000)
+}
+
+const btn = { fontSize: 12, padding: '3px 10px', border: `1px solid ${C.line}`, borderRadius: 6, background: 'none', color: C.text2, cursor: 'pointer' }
+const inp = { fontSize: 12, padding: '3px 6px', width: 90, border: `1px solid ${C.line}`, borderRadius: 6, background: 'transparent', color: 'inherit' }
+
+const numOrNull = v => (v === '' || v == null ? null : Number(v))
+const txt = v => (v == null ? '' : String(v))
+
+function Field({ label, hint, children }) {
+  return h('label', { style: { display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, flexWrap: 'wrap' } },
+    h('span', { style: { width: 260, color: C.text2 } }, label), children, hint ? h('span', { style: muted() }, hint) : null)
+}
+
+function Group({ title, note, children }) {
+  return h('div', { style: box({ display: 'flex', flexDirection: 'column', gap: 8 }) },
+    h('strong', { style: { fontSize: 12 } }, title), note ? h('div', { style: muted() }, note) : null, children)
+}
+
+function Settings({ ctx, limits, onSaved }) {
+  const s = limits?.settings || {}
+  const a = s.alerts || {}, ch = a.channels || {}, g = s.guard || {}
+  const [f, setF] = useState(() => ({
+    usd_rub: txt(s.usd_rub), day: txt(s.budgets?.day_rub), month: txt(s.budgets?.month_rub),
+    th: (a.thresholds || [80, 95]).join(', '), en: a.enabled !== false, fc: a.forecast !== false, cool: txt(a.cooldown_hours ?? 6),
+    toast: ch.toast !== false, os: !!ch.os, tg: !!ch.telegram, chat: !!ch.chat, tgid: a.telegram?.chat_id || '',
+    mode: g.mode || 'off', stopAll: txt(g.stop_all_percent), stopDel: txt(g.stop_delegation_percent),
+    budgetBlock: g.budget_block !== false, sCap: txt(g.session_token_cap), subCap: txt(g.subagent_token_cap), rubCap: txt(g.session_rub_cap),
+    prices: JSON.stringify(s.prices || {})
+  }))
+  const [msg, setMsg] = useState('')
+  const set = k => ev => setF({ ...f, [k]: ev.target.type === 'checkbox' ? ev.target.checked : ev.target.value })
+  const num = k => h('input', { style: inp, value: f[k], onChange: set(k), placeholder: 'нет' })
+  const chk = k => h('input', { type: 'checkbox', checked: f[k], onChange: set(k) })
+  const save = async () => {
+    try {
+      let prices = {}
+      try { prices = f.prices.trim() ? JSON.parse(f.prices) : {} } catch { throw new Error('цены моделей: неверный JSON') }
+      const st = await ctx.rest('/settings', { method: 'POST', body: {
+        usd_rub: numOrNull(f.usd_rub),
+        budgets: { day_rub: numOrNull(f.day), month_rub: numOrNull(f.month) },
+        alerts: { enabled: f.en, forecast: f.fc, cooldown_hours: numOrNull(f.cool) ?? 6,
+          thresholds: f.th.split(/[,\s]+/).filter(Boolean).map(Number),
+          channels: { toast: f.toast, os: f.os, telegram: f.tg, chat: f.chat }, telegram: { chat_id: f.tgid.trim() } },
+        guard: { mode: f.mode, stop_all_percent: numOrNull(f.stopAll), stop_delegation_percent: numOrNull(f.stopDel),
+          budget_block: f.budgetBlock, session_token_cap: numOrNull(f.sCap), subagent_token_cap: numOrNull(f.subCap),
+          session_rub_cap: numOrNull(f.rubCap) },
+        prices } })
+      setMsg('✓ Сохранено'); onSaved && onSaved(st)
+    } catch (e) { setMsg('Ошибка: ' + (e && e.message ? e.message : e)) }
+  }
+  const tgTest = async () => {
+    setMsg('Отправка…')
+    try {
+      await save()
+      const r = await ctx.rest('/telegram/test', { method: 'POST', body: {} })
+      setMsg(r.ok ? '✓ Тест отправлен в Telegram' : 'Telegram: ' + r.error)
+    } catch (e) { setMsg('Ошибка: ' + (e && e.message ? e.message : e)) }
+  }
+  const sel = h('select', { style: { ...inp, width: 'auto' }, value: f.mode, onChange: set('mode') },
+    h('option', { value: 'off' }, 'выключена'), h('option', { value: 'warn' }, 'только предупреждать'), h('option', { value: 'block' }, 'останавливать'))
+  return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
+    h(Group, { title: '🔔 Уведомления', note: 'Когда лимит близок к концу, прогноз «кончится до сброса» или превышен бюджет.' },
+      h(Field, { label: 'Уведомления включены' }, chk('en')),
+      h(Field, { label: 'Пороги, % (через запятую)' }, h('input', { style: inp, value: f.th, onChange: set('th') })),
+      h(Field, { label: 'Прогноз «кончится до сброса»' }, chk('fc')),
+      h(Field, { label: 'Не повторять одно и то же, часов' }, h('input', { style: inp, value: f.cool, onChange: set('cool') })),
+      h(Field, { label: 'Всплывающее окно в приложении' }, chk('toast')),
+      h(Field, { label: 'Системное уведомление ОС' }, chk('os')),
+      h(Field, { label: 'Сообщение агента в чате', hint: 'агент сам упомянет предупреждение в начале ответа (тратит немного токенов)' }, chk('chat')),
+      h(Field, { label: 'Telegram (через бота Hermes)' }, chk('tg')),
+      h(Field, { label: 'Telegram chat id', hint: 'ваш числовой id; бот Hermes должен быть настроен' },
+        h('input', { style: inp, value: f.tgid, onChange: set('tgid'), placeholder: '123456789' }),
+        h('button', { type: 'button', style: btn, onClick: tgTest }, 'Тест'))),
+    h(Group, { title: '🛡 Защита от перерасхода', note: 'Работает на сервере и в Telegram-сессиях тоже. «Останавливать» блокирует новые ходы и вызовы инструментов, агент сообщает причину. Снять — кнопкой «Приостановить» или /limits snooze 60.' },
+      h(Field, { label: 'Режим' }, sel),
+      h(Field, { label: 'Остановить всё при лимите подписки ≥, %', hint: 'любое окно (5ч или неделя) выбранного провайдера' }, num('stopAll')),
+      h(Field, { label: 'Запретить запуск субагентов при ≥, %' }, num('stopDel')),
+      h(Field, { label: 'Остановить API при превышении бюджета' }, chk('budgetBlock')),
+      h(Field, { label: 'Лимит токенов на сессию', hint: 'без чтения кэша' }, num('sCap')),
+      h(Field, { label: 'Лимит токенов на субагента', hint: 'без чтения кэша' }, num('subCap')),
+      h(Field, { label: 'Лимит расхода на сессию, ₽', hint: 'только API' }, num('rubCap'))),
+    h(Group, { title: '💰 Бюджет и курс' },
+      h(Field, { label: 'Бюджет API на день, ₽' }, num('day')),
+      h(Field, { label: 'Бюджет API на месяц, ₽' }, num('month')),
+      h(Field, { label: 'Курс ₽ за $ (пусто = курс ЦБ)' }, h('input', { style: inp, value: f.usd_rub, onChange: set('usd_rub'), placeholder: 'авто' })),
+      h(Field, { label: 'Цены моделей, USD / 1 млн', hint: '[вход, выход, кэш]' },
+        h('input', { style: { ...inp, width: 380 }, value: f.prices, onChange: set('prices'), placeholder: '{"deepseek-v4.1-flash": [0.15, 0.6, 0.003]}' }))),
+    h('div', { style: { display: 'flex', gap: 8, alignItems: 'center' } },
+      h('button', { type: 'button', style: { ...btn, background: C.accent, color: 'var(--ui-accent-foreground, white)' }, onClick: save }, 'Сохранить'),
+      h('span', { style: muted() }, msg)))
+}
+
+function GuardBar({ ctx, limits, onChange }) {
+  const g = limits?.guard
+  if (!g || g.mode === 'off') return null
+  const viol = g.violations || []
+  const color = g.snoozed ? C.text3 : viol.length ? (g.mode === 'block' ? C.bad : C.warn) : C.text3
+  const act = minutes => ctx.rest('/guard/snooze', { method: 'POST', body: { minutes } }).then(() => onChange && onChange())
+  return h('div', { style: { fontSize: 12, padding: '6px 10px', borderRadius: 6, border: `1px solid ${color}`, color } },
+    h('div', { style: { display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'center' } },
+      h('span', null, `🛡 Защита: ${g.mode === 'block' ? 'останавливает' : 'предупреждает'}` +
+        (g.snoozed ? ` · приостановлена до ${clock(g.snooze_until)}` : viol.length ? '' : ' · всё в норме')),
+      g.snoozed ? h('button', { type: 'button', style: btn, onClick: () => act(0) }, 'Включить')
+        : viol.length ? h('button', { type: 'button', style: btn, onClick: () => act(60) }, 'Приостановить на 1 ч') : null),
+    !g.snoozed ? viol.map((v, i) => h('div', { key: i }, '🛑 ' + v.text)) : null)
+}
+
+function Section({ title, children, right }) {
+  return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+    h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' } },
+      h('strong', { style: { fontSize: 13 } }, title), right || null),
+    children)
+}
+
+// ---------- страница ----------
+function Page({ ctx }) {
+  const sid = useValue(host.state.focusedStoredSessionId)
+  const [range, setRange] = useState(() => ctx.storage.get('range', 'day'))
+  const [metric, setMetric] = useState('tokens')
+  const [showSet, setShowSet] = useState(false)
+  const eff = range === 'session' && !sid ? 'day' : range
+  const set = r => { setRange(r); ctx.storage.set('range', r) }
+  const limits = useLimits(ctx)
+  const q = useStats(ctx, eff, sid)
+  const stats = q.data
+  const t = stats?.totals
+  return h('div', { style: { padding: 16, overflow: 'auto', height: '100%', display: 'flex', flexDirection: 'column', gap: 16, color: C.text2 } },
+    h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 } },
+      h('strong', { style: { fontSize: 16, color: 'var(--ui-text-primary, inherit)' } }, 'Расход и лимиты'),
+      h('div', { style: { display: 'flex', gap: 8, alignItems: 'center' } },
+        h(Tabs, { value: eff, onChange: set, items: RANGES, disabled: { session: !sid } }),
+        h('button', { type: 'button', style: btn, onClick: () => { ctx.rest('/limits?refresh=true').then(() => { q.refetch(); limits.refetch() }) } }, '↻ Обновить'),
+        h('button', { type: 'button', style: btn, title: 'Скачать таблицу сессий (CSV)', onClick: () => ctx.rest(`/export?range=${eff}&format=csv` + (eff === 'session' ? '&session_id=' + encodeURIComponent(sid) : '')).then(r => download(r.filename, r.mime, r.content)) }, '⭳ CSV'),
+        h('button', { type: 'button', style: btn, title: 'Скачать полные данные (JSON)', onClick: () => ctx.rest(`/export?range=${eff}&format=json` + (eff === 'session' ? '&session_id=' + encodeURIComponent(sid) : '')).then(r => download(r.filename, r.mime, r.content)) }, '⭳ JSON'),
+        h('button', { type: 'button', style: btn, title: 'Скопировать текстовую сводку (для Telegram)', onClick: () => ctx.rest('/digest').then(r => ctx.os.writeClipboard(r.text).then(() => host.notify({ kind: 'success', message: 'Сводка скопирована' }))) }, '⧉ Сводка'),
+        h('button', { type: 'button', style: btn, onClick: () => setShowSet(!showSet) }, '⚙ Настройки'))),
+    showSet ? h(Settings, { ctx, limits: limits.data, onSaved: () => { limits.refetch(); q.refetch() } }) : null,
+    h(GuardBar, { ctx, limits: limits.data, onChange: () => limits.refetch() }),
+    h(Alerts, { limits: limits.data }),
+    h(Budgets, { limits: limits.data }),
+    limits.isError ? h('div', { style: { color: C.bad } }, 'Бэкенд плагина недоступен: добавьте usage-meter в plugins.enabled (config.yaml) и перезапустите Hermes.') : null,
+    h(Section, { title: 'Лимиты подписок' }, limits.data ? h(LimitCards, { limits: limits.data, stats }) : h('div', { style: muted() }, 'Загрузка…')),
+    q.isError ? h('div', { style: { color: C.bad } }, 'Не удалось получить статистику.') : null,
+    !stats ? h('div', { style: muted() }, 'Загрузка статистики…') : h(Fragment, null,
+      h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+        h(Stat, { label: 'Токенов всего', value: full(t.tokens.total), sub: (stats.previous ? delta(t.tokens.total, stats.previous.tokens.total) : null) || short(t.tokens.total) }),
+        h(Stat, { label: 'Вход / выход', value: `${short(t.tokens.input)} / ${short(t.tokens.output)}`, sub: `reasoning ${short(t.tokens.reasoning)}` }),
+        h(Stat, { label: 'Кэш (чтение / запись)', value: `${short(t.tokens.cache_read)} / ${short(t.tokens.cache_write)}` }),
+        h(Stat, { label: 'Запросов к API', value: full(t.calls), sub: `${t.sessions} сессий/субагентов` }),
+        h(Stat, { label: 'Потрачено по API', value: rub(t.api_rub), sub: (stats.previous ? delta(t.api_rub, stats.previous.api_rub, true) : null) || `курс ${stats.fx.usd_rub.toFixed(2)} ₽/$ (${stats.fx.source})` })),
+      h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+        [['Основной агент', stats.split.main], ['Субагенты', stats.split.subagent]].map(([name, g]) =>
+          h('div', { key: name, style: box({ flex: '1 1 260px' }) },
+            h('div', { style: muted() }, name),
+            h('div', { style: { fontSize: 16, fontWeight: 600 } }, full(g.tokens.total) + ' ток.'),
+            h('div', { style: muted() }, `вх ${short(g.tokens.input)} · вых ${short(g.tokens.output)} · кэш ${short(g.tokens.cache_read + g.tokens.cache_write)} · запросов ${full(g.calls)}`),
+            t.tokens.total ? h('div', { style: { marginTop: 4, display: 'flex', gap: 6, alignItems: 'center' } },
+              h(Bar, { value: (g.tokens.total / t.tokens.total) * 100, color: C.accent }), h('span', { style: muted() }, Math.round((g.tokens.total / t.tokens.total) * 100) + '%')) : null))),
+      h(Section, {
+        title: 'Динамика',
+        right: h(Tabs, { value: metric, onChange: setMetric, items: [['tokens', 'Токены'], ['rub', '₽ (экв.)']] })
+      }, h(Timeline, { data: stats.timeline, metric })),
+      h(Section, { title: 'По провайдерам и моделям (клик — раскрыть: основной агент / субагенты / модели)' }, h(ProviderTable, { stats })),
+      stats.by_source.length ? h(Section, { title: 'По источникам' }, h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+        stats.by_source.map(s => h('div', { key: s.source, style: box({ flex: '0 1 200px' }) },
+          h('div', { style: muted() }, s.source), h('div', { style: { fontWeight: 600 } }, short(s.tokens.total) + ' ток.'),
+          h('div', { style: muted() }, `${full(s.calls)} запр.`))))) : null,
+      stats.insights?.length ? h(Section, { title: 'Подсказки' }, h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+        stats.insights.map((i, k) => h('div', { key: k, style: { fontSize: 12, color: i.level === 'warn' ? C.warn : i.level === 'ok' ? C.text3 : C.text2 } },
+          (i.level === 'warn' ? '⚠ ' : i.level === 'ok' ? '✓ ' : '💡 ') + i.text)))) : null,
+      stats.by_project?.length ? h(Section, { title: 'По проектам (рабочая папка / git-репозиторий)' }, h('div', { style: { display: 'flex', flexDirection: 'column', gap: 3 } },
+        stats.by_project.slice(0, 12).map(pr => h('div', { key: pr.project, style: { display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 } },
+          h('span', { style: { width: 180, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: pr.project }, pr.project),
+          h(Bar, { value: (pr.tokens.total / (stats.by_project[0].tokens.total || 1)) * 100, color: C.accent }),
+          h('span', { style: { width: 110, textAlign: 'right' } }, short(pr.tokens.total) + ' ток.'),
+          h('span', { style: { width: 80, textAlign: 'right', color: C.text3 } }, pr.rub > 0.005 ? rub(pr.rub) : ''))))) : null,
+      h(Section, { title: 'Сессии и субагенты' }, h(SessionTable, { stats })),
+      h('div', { style: muted() },
+        '≈ — оценка: доля лимита считается по весу токенов и калибруется по текущим окнам провайдера (включая использование вне Hermes). ' +
+        (stats.events_since ? `Точная посписочная статистика ведётся с ${clock(stats.events_since)}; раньше — по итогам сессий, распределённым по времени.` : 'Точная статистика появится после первых запросов с включённым плагином.') +
+        ' Для подписок «₽ (экв.)» — стоимость по тарифам API, в рублях по курсу ЦБ.')))
+}
+
+export default {
+  id: ID, name: 'Usage Meter',
+  register(ctx) {
+    ctx.registerMany([
+      { id: 'pane', area: 'panes', title: 'Лимиты', data: { placement: 'right', width: '300px' }, render: () => h(Pane, { ctx }) },
+      { id: 'chip', area: STATUSBAR_AREAS.right, order: 110, render: () => h(Chip, { ctx }) },
+      { id: 'page', area: ROUTES_AREA, data: { path: '/usage' }, render: () => h(Page, { ctx }) },
+      { id: 'nav', area: SIDEBAR_NAV_AREA, data: { path: '/usage', label: 'Расход', codicon: 'graph' } },
+      { id: 'open', area: PALETTE_AREA, data: { id: 'usage-meter.open', label: 'Открыть расход и лимиты', keywords: ['limits', 'usage', 'лимиты', 'расход', 'токены'], run: () => host.navigate('/usage') } }
+    ])
+  }
+}
