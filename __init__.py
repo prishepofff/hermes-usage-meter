@@ -25,6 +25,13 @@ def _on_api_call(**kwargs):
         log.debug("usage-meter hook failed", exc_info=True)
 
 
+def _on_api_error(**kwargs):
+    try:
+        _core().record_error(**kwargs)
+    except Exception:
+        log.debug("usage-meter api_request_error hook failed", exc_info=True)
+
+
 def _pre_llm_call(**kwargs):
     try:
         return _core().guard().on_pre_llm_call(**kwargs)
@@ -49,6 +56,7 @@ def _limits_command(raw_args: str = "", **_):
 def register(ctx):
     ctx.register_hook("post_api_request", _on_api_call)
     ctx.register_hook("post_auxiliary_call", _on_api_call)
+    ctx.register_hook("api_request_error", _on_api_error)
     ctx.register_hook("pre_llm_call", _pre_llm_call)
     ctx.register_hook("pre_tool_call", _pre_tool_call)
     try:
@@ -57,6 +65,7 @@ def register(ctx):
     except Exception:
         log.debug("usage-meter: register_command unavailable", exc_info=True)
     try:
+        _core().ensure_schema()
         _core().guard().start_monitor()
     except Exception:
         log.debug("usage-meter: monitor not started", exc_info=True)

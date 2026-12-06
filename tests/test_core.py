@@ -38,6 +38,17 @@ def make_state_db(home: Path, now: float):
          10_000, 2_000, 0, 0, 0, "/w/proj", None, "plusvibe", None, 0.0, None, "unknown", "sub", 3, 2),
     ]
     db.executemany("INSERT INTO sessions VALUES(" + ",".join("?" * 23) + ")", rows)
+    db.execute("CREATE TABLE messages(id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, tool_name TEXT, timestamp REAL)")
+    db.executemany("INSERT INTO messages(session_id, role, tool_name, timestamp) VALUES(?,?,?,?)",
+                   [("s1", "user", None, now - 500)] + [("s1", "tool", "terminal", now - 400 + i) for i in range(5)] +
+                   [("s2", "tool", "read_file", now - 300)])
+    db.execute("""CREATE TABLE session_model_usage(session_id TEXT, model TEXT, billing_provider TEXT DEFAULT '', billing_base_url TEXT DEFAULT '',
+        billing_mode TEXT DEFAULT '', task TEXT DEFAULT '', api_call_count INT DEFAULT 0, input_tokens INT DEFAULT 0, output_tokens INT DEFAULT 0,
+        cache_read_tokens INT DEFAULT 0, cache_write_tokens INT DEFAULT 0, reasoning_tokens INT DEFAULT 0, estimated_cost_usd REAL DEFAULT 0,
+        actual_cost_usd REAL DEFAULT 0, cost_status TEXT, cost_source TEXT, first_seen REAL, last_seen REAL)""")
+    db.executemany("INSERT INTO session_model_usage(session_id, model, billing_provider, task, api_call_count, input_tokens, output_tokens, cache_read_tokens, last_seen) VALUES(?,?,?,?,?,?,?,?,?)",
+                   [("s1", "claude-sonnet-5-5", "anthropic", "", 10, 1000, 5000, 100000, now - 600),
+                    ("s1", "claude-haiku-5-5", "anthropic", "title_generation", 1, 100, 20, 0, now - 600)])
     db.commit()
     db.close()
 
@@ -136,6 +147,67 @@ def sub_limits(c, now, pct):
             "fetched_at": time.time(), "windows": [{"label": "Current session", "used_percent": pct,
                                                     "resets_at": now + 3600, "resets_in": 3600}]}},
         {"provider": "plusvibe", "label": "DeepSeek", "kind": "api", "snapshot": None}]}
+
+
+class NewFeatureTests(Base):
+    def test_deepseek_peak_schedule_and_cost_doubling(self):
+        import datetime as dt
+        peak = dt.datetime(2026, 12, 7, 2, 0, tzinfo=dt.timezone.utc).timestamp()       # понедельник 02:00 UTC
+        off = dt.datetime(2026, 12, 7, 12, 0, tzinfo=dt.timezone.utc).timestamp()
+        sat = dt.datetime(2026, 12, 5, 2, 0, tzinfo=dt.timezone.utc).timestamp()        # суббота
+        self.assertTrue(self.c.deepseek_peak(peak))
+        self.assertFalse(self.c.deepseek_peak(off))
+        self.assertFalse(self.c.deepseek_peak(sat))
+        tok = {"input": 10000, "output": 2000, "cache_read": 0, "cache_write": 0}
+        base = self.c._own_cost_usd("deepseek-v4.1-flash", tok, off)
+        self.assertAlmostEqual(self.c._own_cost_usd("deepseek-v4.1-flash", tok, peak), base * 2)
+        self.assertAlmostEqual(self.c._own_cost_usd("deepseek-v4.1-flash", tok), base)
+        self.assertAlmostEqual(self.c._own_cost_usd("claude-sonnet-5-5", tok, peak) or 0, 0)  # пик только для DeepSeek
+
+    def test_error_hook_and_summary(self):
+        self.c.record_error(provider="anthropic", model="m", status_code=429, reason="rate_limit", retryable=True, session_id="s1")
+        self.c.record_error(provider="anthropic", model="m", status_code=529, reason="overloaded", session_id="s1",
+                            ended_at=time.time() - 3600)
+        e = self.c.error_summary(900)["anthropic"]
+        self.assertEqual(e["recent"], 1)
+        self.assertEqual(e["day"], 2)
+        self.assertIn("429 rate_limit", e["reasons"])
+
+    def test_event_records_ttft_finish_ctx(self):
+        self.c.record_event(session_id="s1", provider="anthropic", model="m", api_request_id="t1", ended_at=self.now,
+                            started_at=self.now - 3.0, first_chunk_at=self.now - 2.5, finish_reason="stop", context_length=200000,
+                            api_duration=3.0, usage={"input_tokens": 1, "output_tokens": 30})
+        r = self.c._read_events(0, None)[0]
+        self.assertAlmostEqual(r["ttft"], 0.5)
+        self.assertEqual((r["finish"], r["ctx"]), ("stop", 200000))
+
+    def test_old_schema_is_migrated(self):
+        import sqlite3 as sq
+        with tempfile.TemporaryDirectory() as t:
+            c = load_core(t)
+            db = sq.connect(c.events_db_path())
+            db.execute("CREATE TABLE events(id INTEGER PRIMARY KEY AUTOINCREMENT, req TEXT UNIQUE, ts REAL NOT NULL, session_id TEXT, "
+                       "provider TEXT, model TEXT, platform TEXT, input INTEGER DEFAULT 0, output INTEGER DEFAULT 0, "
+                       "cache_read INTEGER DEFAULT 0, cache_write INTEGER DEFAULT 0, reasoning INTEGER DEFAULT 0, duration REAL)")
+            db.commit(); db.close()
+            c._MIGRATED["done"] = False
+            c.ensure_schema()
+            cols = {r[1] for r in sq.connect(c.events_db_path()).execute("PRAGMA table_info(events)")}
+            self.assertTrue({"ttft", "finish", "ctx"} <= cols)
+
+    def test_analytics_bundle(self):
+        b = self.c.analytics().bundle("week")
+        self.assertEqual({m["model"] for m in b["models"]}, {"claude-sonnet-5-5"})
+        self.assertEqual(b["tools"][0]["tool"], "terminal")
+        self.assertEqual(b["aux"]["tasks"][0]["task"], "title_generation")
+        self.assertGreater(b["cache"]["hit_percent"], 90)
+
+    def test_activity(self):
+        a = self.c.analytics().activity(30)
+        self.assertEqual(a["active_days"], 1)
+        self.assertEqual(a["streak"], 1)
+        self.assertEqual(len(a["hours"]), 24)
+        self.assertGreater(sum(d["tokens"] for d in a["days"]), 0)
 
 
 class ProviderBackoffTests(Base):
@@ -276,6 +348,33 @@ class GuardTests(Base):
         self.assertIn("приостановлена", self.g.command("snooze 5"))
         self.assertIn("включена", self.g.command("resume"))
         self.assertIn("Команды", self.g.command("wat"))
+
+    def test_tool_call_caps(self):
+        self.c.save_settings({"guard": {"mode": "block", "session_tool_cap": 5}})
+        v = self.g.evaluate("s1", "claude-sonnet-5-5")
+        self.assertTrue(any(x["rule"] == "tool_cap" for x in v))
+        self.assertFalse(any(x["rule"] == "tool_cap" for x in self.g.evaluate("s2", "deepseek-v4.1-flash")))
+        self.c.save_settings({"guard": {"session_tool_cap": None, "day_tool_cap": 6}})
+        self.g.day_tool_calls.cache.clear()
+        self.assertTrue(any(x["rule"] == "day_tool_cap" for x in self.g.evaluate("s1", "claude-sonnet-5-5")))
+
+    def test_cron_reserve_only_for_cron(self):
+        self.c.save_settings({"guard": {"mode": "block", "cron_reserve_percent": 60}})
+        self.set_limits(70)
+        self.assertEqual(self.g.evaluate("s1", "claude-sonnet-5-5", "", "cli"), [])
+        v = self.g.evaluate("s1", "claude-sonnet-5-5", "", "cron")
+        self.assertEqual([x["rule"] for x in v], ["cron_reserve"])
+        r = self.g.on_pre_llm_call(session_id="s1", model="claude-sonnet-5-5", platform="cron")
+        self.assertEqual(r["action"], "block")
+        self.assertIsNone(self.g.on_pre_llm_call(session_id="s1", model="claude-sonnet-5-5", platform="cli"))
+
+    def test_crit_chat_notice_asks_to_save_progress(self):
+        self.c.save_settings({"alerts": {"channels": {"chat": True}}, "budgets": {"day_rub": 0.0001}})
+        self.g._chat_sent.clear(); self.g._alerts_cached.cache.clear()
+        # бюджет уже превышен локально (расходы DeepSeek > 0.0001 ₽) -> крит
+        r = self.g.chat_notice("s9")
+        self.assertIsNotNone(r)
+        self.assertIn("сохрани прогресс", r["context"])
 
     def test_status_reports_violations(self):
         self.c.save_settings({"guard": {"mode": "warn", "stop_all_percent": 90}})

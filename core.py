@@ -84,9 +84,14 @@ CREATE TABLE IF NOT EXISTS events(
   id INTEGER PRIMARY KEY AUTOINCREMENT, req TEXT UNIQUE, ts REAL NOT NULL,
   session_id TEXT, provider TEXT, model TEXT, platform TEXT,
   input INTEGER DEFAULT 0, output INTEGER DEFAULT 0, cache_read INTEGER DEFAULT 0,
-  cache_write INTEGER DEFAULT 0, reasoning INTEGER DEFAULT 0, duration REAL);
+  cache_write INTEGER DEFAULT 0, reasoning INTEGER DEFAULT 0, duration REAL,
+  ttft REAL, finish TEXT, ctx INTEGER);
 CREATE INDEX IF NOT EXISTS ev_ts ON events(ts);
 CREATE INDEX IF NOT EXISTS ev_sid ON events(session_id);
+CREATE TABLE IF NOT EXISTS errors(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, session_id TEXT, provider TEXT, model TEXT,
+  status INTEGER, reason TEXT, retryable INTEGER);
+CREATE INDEX IF NOT EXISTS er_ts ON errors(ts);
 CREATE TABLE IF NOT EXISTS snapshots(
   ts REAL NOT NULL, provider TEXT, label TEXT, used_percent REAL, resets_at REAL);
 CREATE INDEX IF NOT EXISTS sn_ts ON snapshots(ts);
@@ -106,8 +111,33 @@ def _events_conn(readonly: bool = False) -> sqlite3.Connection:
         except sqlite3.Error:
             pass
         conn.executescript(_SCHEMA)
+        _migrate(conn)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+_MIGRATED = {"done": False}
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Старые базы (до 0.5) дополняются колонками ttft/finish/ctx."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(events)")}
+    for name, typ in (("ttft", "REAL"), ("finish", "TEXT"), ("ctx", "INTEGER")):
+        if name not in cols:
+            conn.execute(f"ALTER TABLE events ADD COLUMN {name} {typ}")
+    conn.commit()
+    _MIGRATED["done"] = True
+
+
+def ensure_schema() -> None:
+    """Один раз на процесс: создать/обновить базу событий, даже если процесс только читает."""
+    if _MIGRATED["done"]:
+        return
+    try:
+        with closing(_events_conn()):
+            pass
+    except Exception:
+        log.debug("usage-meter: ensure_schema failed", exc_info=True)
 
 
 # ------------------------------------------------------------------ запись событий (hook)
@@ -127,13 +157,21 @@ def record_event(**kw: Any) -> None:
         sid = "aux:" + str(kw["aux_task"])
     ended = kw.get("ended_at") or time.time()
     req = kw.get("api_request_id") or f"{sid}:{kw.get('api_call_count')}:{ended}"
+    ttft = None
+    try:  # время до первого токена; нет чанка = нет замера (не ноль)
+        if kw.get("first_chunk_at") and kw.get("started_at"):
+            ttft = max(0.0, float(kw["first_chunk_at"]) - float(kw["started_at"]))
+    except (TypeError, ValueError):
+        ttft = None
+    ctxlen = kw.get("context_length")
     try:
         with closing(_events_conn()) as db, db:
             db.execute(
                 "INSERT OR IGNORE INTO events(req,ts,session_id,provider,model,platform,input,output,"
-                "cache_read,cache_write,reasoning,duration) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                "cache_read,cache_write,reasoning,duration,ttft,finish,ctx) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (str(req), float(ended), sid, str(kw.get("provider") or ""), str(kw.get("model") or ""),
-                 str(kw.get("platform") or ""), inp, out, cr, cw, rs, kw.get("api_duration")))
+                 str(kw.get("platform") or ""), inp, out, cr, cw, rs, kw.get("api_duration"), ttft,
+                 str(kw.get("finish_reason") or "")[:40] or None, int(ctxlen) if isinstance(ctxlen, (int, float)) else None))
     except Exception:
         log.debug("usage-meter: record_event failed", exc_info=True)
     _maybe_prune()
@@ -154,6 +192,43 @@ def _maybe_prune() -> None:
             db.execute("DELETE FROM events WHERE ts < ?", (time.time() - 400 * 86400,))
     except Exception:
         log.debug("usage-meter: prune failed", exc_info=True)
+
+
+def record_error(**kw: Any) -> None:
+    """Хук api_request_error: каждая неудачная попытка запроса (429, перегрузка, таймаут...)."""
+    try:
+        err = kw.get("error") if isinstance(kw.get("error"), dict) else {}
+        with closing(_events_conn()) as db, db:
+            db.execute("INSERT INTO errors(ts,session_id,provider,model,status,reason,retryable) VALUES(?,?,?,?,?,?,?)",
+                       (float(kw.get("ended_at") or time.time()), str(kw.get("session_id") or ""),
+                        str(kw.get("provider") or ""), str(kw.get("model") or ""),
+                        kw.get("status_code") if isinstance(kw.get("status_code"), int) else None,
+                        str(kw.get("reason") or err.get("type") or "")[:60],
+                        1 if kw.get("retryable") else 0))
+            db.execute("DELETE FROM errors WHERE ts < ?", (time.time() - 90 * 86400,))
+    except Exception:
+        log.debug("usage-meter: record_error failed", exc_info=True)
+
+
+def error_summary(window_s: float = 900.0) -> dict:
+    """Ошибки провайдеров за окно (по умолчанию 15 мин) и за сутки — сигнал «провайдер сейчас плохо отвечает»."""
+    out: dict = {}
+    try:
+        now = time.time()
+        with closing(_events_conn(readonly=True)) as db:
+            for r in db.execute("SELECT provider, reason, status, COUNT(*) n, MAX(ts) last FROM errors WHERE ts >= ? "
+                                "GROUP BY provider, reason, status", (now - 86400,)):
+                p = out.setdefault(r["provider"] or "?", {"recent": 0, "day": 0, "reasons": {}, "last_ts": 0.0, "last": None})
+                p["day"] += r["n"]
+                key = f"{r['status'] or ''} {r['reason'] or ''}".strip() or "error"
+                p["reasons"][key] = p["reasons"].get(key, 0) + r["n"]
+                if r["last"] > p["last_ts"]:
+                    p["last_ts"], p["last"] = r["last"], key
+            for r in db.execute("SELECT provider, COUNT(*) n FROM errors WHERE ts >= ? GROUP BY provider", (now - window_s,)):
+                out.setdefault(r["provider"] or "?", {"recent": 0, "day": 0, "reasons": {}, "last_ts": 0.0, "last": None})["recent"] = r["n"]
+    except Exception:
+        pass
+    return out
 
 
 # ------------------------------------------------------------------ курс валют
@@ -333,30 +408,75 @@ def _fetch_cached(provider: str) -> Optional[dict]:
     return snap
 
 
-def _deepseek_balance() -> Optional[dict]:
-    """Баланс прямого DeepSeek API (если в Hermes есть DEEPSEEK_API_KEY)."""
+def _secret(name: str) -> Optional[str]:
+    """Ключ провайдера через область секретов Hermes (учитывает профиль), а не напрямую из окружения."""
     try:
-        from hermes_cli.config import get_env_value
-        key = get_env_value("DEEPSEEK_API_KEY")
+        from agent.secret_scope import get_secret
+        return get_secret(name) or None
     except Exception:
-        key = None
+        return None
+
+
+_balance_cache: dict = {}
+
+
+def _http_json(url: str, key: str, timeout: float = 8.0) -> dict:
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}", "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _cached_balance(name: str, fetch) -> Optional[dict]:
+    """Баланс с кэшем 60 с; при сбое — последний удачный снимок с пометкой stale."""
+    hit = _balance_cache.get(name)
+    if hit and time.time() - hit["ts"] < 60:
+        return hit["val"]
+    try:
+        val = fetch()
+    except Exception as exc:
+        log.debug("usage-meter: balance %s failed: %s", name, type(exc).__name__)
+        if hit and hit["val"]:
+            stale = dict(hit["val"], stale=True, error=type(exc).__name__)
+            return stale
+        return None
+    _balance_cache[name] = {"ts": time.time(), "val": val}
+    return val
+
+
+def _deepseek_balance() -> Optional[dict]:
+    """Баланс прямого DeepSeek API: всего / подаренный (сгорает) / пополненный; в рублях по курсу."""
+    key = _secret("DEEPSEEK_API_KEY")
     if not key:
         return None
-    try:
-        req = urllib.request.Request("https://api.deepseek.com/user/balance",
-                                     headers={"Authorization": f"Bearer {key}", "Accept": "application/json"})
-        with urllib.request.urlopen(req, timeout=6) as r:
-            d = json.loads(r.read().decode("utf-8"))
+
+    def fetch():
+        d = _http_json("https://api.deepseek.com/user/balance", key)
         fx = get_fx()
         infos = []
         for b in d.get("balance_infos", []):
-            amt = float(b.get("total_balance") or 0)
             cur = b.get("currency")
-            rub = amt * (fx["cny_rub"] if cur == "CNY" else fx["usd_rub"] if cur == "USD" else 0)
-            infos.append({"currency": cur, "amount": amt, "rub": rub or None})
-        return {"available": d.get("is_available"), "infos": infos}
-    except Exception:
+            rate = fx["cny_rub"] if cur == "CNY" else fx["usd_rub"] if cur == "USD" else 0
+            f = lambda k: float(b.get(k) or 0)  # noqa: E731
+            infos.append({"currency": cur, "amount": f("total_balance"), "granted": f("granted_balance"),
+                          "topped_up": f("topped_up_balance"), "rub": f("total_balance") * rate or None})
+        return {"kind": "deepseek", "available": d.get("is_available"), "infos": infos, "stale": False}
+    return _cached_balance("deepseek", fetch)
+
+
+def _openrouter_balance() -> Optional[dict]:
+    """OpenRouter: расход по периодам и остаток лимита ключа (счётчики включают другие приложения на том же ключе)."""
+    key = _secret("OPENROUTER_API_KEY")
+    if not key:
         return None
+
+    def fetch():
+        d = (_http_json("https://openrouter.ai/api/v1/key", key) or {}).get("data") or {}
+        fx = get_fx()
+        num = lambda k: (float(d[k]) if isinstance(d.get(k), (int, float)) else None)  # noqa: E731
+        usd = {k: num(k) for k in ("usage", "usage_daily", "usage_weekly", "usage_monthly", "limit", "limit_remaining")}
+        return {"kind": "openrouter", "usd": usd, "rub": {k: (v * fx["usd_rub"] if v is not None else None) for k, v in usd.items()},
+                "stale": False}
+    return _cached_balance("openrouter", fetch)
 
 
 _bg_flag = {"running": False}
@@ -448,8 +568,12 @@ def get_limits(force: bool = False) -> dict:
             entry = {"provider": p, "label": _label(p, models_by_prov.get(p, [])),
                      "kind": kinds.get(p) or ("subscription" if has_windows else "api"),
                      "snapshot": snap, "stale": stale}
-            if p in ("deepseek",):
+            if p == "deepseek":
                 entry["balance"] = _deepseek_balance()
+            elif p == "openrouter":
+                entry["balance"] = _openrouter_balance()
+            if any("deepseek" in (m or "").lower() for m in models_by_prov.get(p, [])):
+                entry["peak_now"] = deepseek_peak(now)
             out.append(entry)
         _save_kinds(kinds)
         try:  # история снимков для прогноза и калибровки (устаревшие не пишем)
@@ -493,13 +617,22 @@ def _price_for(model: str) -> Optional[tuple[float, float, float]]:
     return None
 
 
-def _own_cost_usd(model: str, t: dict) -> Optional[float]:
+def deepseek_peak(ts: float) -> bool:
+    """Пиковое окно DeepSeek (цена ×2): пн–пт 01:00–04:00 и 06:00–10:00 UTC (по таблице тарифов Hermes)."""
+    d = datetime.utcfromtimestamp(ts)
+    return d.weekday() < 5 and (1 <= d.hour < 4 or 6 <= d.hour < 10)
+
+
+def _own_cost_usd(model: str, t: dict, ts: Optional[float] = None) -> Optional[float]:
     pr = _price_for(model)
     if not pr:
         return None
     pin, pout, pcr = pr
     # cache_write оцениваем как обычный input
-    return ((t["input"] + t["cache_write"]) * pin + t["output"] * pout + t["cache_read"] * pcr) / 1e6
+    cost = ((t["input"] + t["cache_write"]) * pin + t["output"] * pout + t["cache_read"] * pcr) / 1e6
+    if ts and "deepseek" in (model or "").lower() and deepseek_peak(ts):
+        cost *= 2  # пиковый тариф считаем по моменту каждого запроса
+    return cost
 
 
 def zero() -> dict:
@@ -602,15 +735,18 @@ def _allocate_cost(records: list[dict], sessions: dict) -> None:
             c = s.get("estimated_cost_usd")
         status = (s.get("cost_status") or "").lower()
         if (c is None or c == 0) and status != "included":
-            own = [_own_cost_usd(r["model"], r["tok"]) for r in rs]
+            own = [_own_cost_usd(r["model"], r["tok"], r["t0"] if not r.get("approx") else None) for r in rs]
             if any(o is not None for o in own):
-                c = sum(o or 0.0 for o in own)
+                for r, o in zip(rs, own):  # точная цена каждого запроса, без размазывания по весу
+                    r["usd"] = o
+                continue
         wsum = sum(weight(r["tok"]) for r in rs) or 1.0
         for r in rs:
             r["usd"] = (c * weight(r["tok"]) / wsum) if c is not None else None
 
 
 def collect(range_name: str, session_id: Optional[str] = None, _shift: bool = False) -> dict:
+    ensure_schema()
     now = time.time()
     fx = get_fx()
     limits = get_limits()
@@ -900,6 +1036,9 @@ DEFAULT_SETTINGS: dict = {
         "session_token_cap": None,     # токены сессии (без чтения кэша)
         "subagent_token_cap": None,    # то же для субагента
         "session_rub_cap": None,       # ₽ на сессию (только API)
+        "session_tool_cap": None,      # вызовов инструментов на сессию
+        "day_tool_cap": None,          # вызовов инструментов за сутки (все сессии)
+        "cron_reserve_percent": None,  # cron/фон не заходят за N% окна подписки: остаток — для интерактива
         "snooze_until": None,          # unix-время, до которого защита выключена
     },
 }
@@ -918,6 +1057,7 @@ SETTINGS_SPEC: dict = {
         "mode": ("enum", ["off", "warn", "block"]),
         "stop_all_percent": _NUM(1, 100), "stop_delegation_percent": _NUM(1, 100), "budget_block": "bool",
         "session_token_cap": _NUM(1, 1e13), "subagent_token_cap": _NUM(1, 1e13), "session_rub_cap": _NUM(0.01, 1e8),
+        "session_tool_cap": _NUM(1, 1e7), "day_tool_cap": _NUM(1, 1e8), "cron_reserve_percent": _NUM(1, 100),
         "snooze_until": _NUM(0, 4e9),
     },
 }
@@ -1259,7 +1399,52 @@ def stats(range_name: str, session_id: Optional[str] = None) -> dict:
         except Exception:
             log.debug("usage-meter: previous failed", exc_info=True)
     d["insights"] = insights(d)
+    if range_name in ("5h", "day", "week", "month") and not session_id:
+        try:
+            d["insights"] += _findings(range_name, d)
+        except Exception:
+            log.debug("usage-meter: findings failed", exc_info=True)
     return d
+
+
+def _findings(range_name: str, d: dict) -> list[dict]:
+    """Детекторы с порогом материальности: фоновые задачи, ошибки провайдеров."""
+    tips: list[dict] = []
+    ax = analytics().aux_tasks(range_name)
+    total = ax["aux_tokens"] + ax["main_tokens"]
+    if total > 200_000 and ax["aux_tokens"] / total >= 0.10:
+        top = ax["tasks"][0]["task"] if ax["tasks"] else "?"
+        tips.append({"level": "info", "text": f"Фоновая работа Hermes ({top} и др.) — {ax['aux_tokens'] / total * 100:.0f}% токенов. "
+                     f"Если она идёт на дорогой модели, задайте дешёвую: auxiliary.{top}.model в config.yaml."})
+    for prov, e in error_summary(86400.0).items():
+        if e["day"] >= 5:
+            top = max(e["reasons"].items(), key=lambda kv: kv[1])[0]
+            tips.append({"level": "warn", "text": f"{prov}: {e['day']} неудачных запросов за сутки (чаще всего: {top}). "
+                         "Проверьте лимит/доступность провайдера или настройте fallback."})
+    return tips
+
+
+def _agent_max_turns() -> Optional[int]:
+    """Потолок итераций за ход из config.yaml (agent.max_turns) — для счётчика N/макс в интерфейсе."""
+    try:
+        import yaml
+        cfg = yaml.safe_load((hermes_home() / "config.yaml").read_text("utf-8")) or {}
+        v = (cfg.get("agent") or {}).get("max_turns")
+        return int(v) if isinstance(v, (int, float)) and v > 0 else None
+    except Exception:
+        return None
+
+
+def analytics():
+    """Модуль аналитики (analytics.py рядом с core.py), загружается лениво."""
+    mod = sys.modules.get("usage_meter_analytics")
+    if mod is None:
+        spec = importlib.util.spec_from_file_location("usage_meter_analytics", Path(__file__).resolve().parent / "analytics.py")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["usage_meter_analytics"] = mod
+        sys.modules.setdefault("usage_meter_core", sys.modules.get(__name__))
+        spec.loader.exec_module(mod)
+    return mod
 
 
 def guard():
@@ -1281,6 +1466,17 @@ def limits_full(refresh: bool = False) -> dict:
         for w in (e.get("snapshot") or {}).get("windows", []):
             if w.get("resets_at"):
                 w["resets_in"] = w["resets_at"] - now
+    ensure_schema()
+    for e in d["providers"]:
+        if "peak_now" in e:
+            e["peak_now"] = deepseek_peak(now)
+    d["errors"] = error_summary()
+    ps = _load_prov_state()
+    for e in d["providers"]:  # состояние опроса: почему данные устарели и когда повтор
+        st = ps.get(e["provider"]) or {}
+        if st.get("fail") and e["kind"] == "subscription":
+            e["fetch_state"] = {"fail": st["fail"], "retry_in": max(0.0, st.get("next", 0) - now)}
+    d["agent_max_turns"] = _agent_max_turns()
     d["forecast"] = forecast(d)
     d["alerts"] = alerts(d)
     d["budgets"] = budget_status()

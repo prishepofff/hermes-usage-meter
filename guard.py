@@ -149,6 +149,26 @@ def session_usage(sid: str) -> dict:
     return {"new_tokens": new_tok, "usd": cost}
 
 
+@_ttl_cache(5)
+def session_tool_calls(sid: str) -> int:
+    try:
+        with closing(core._state_db()) as db:
+            return db.execute("SELECT COUNT(*) FROM messages WHERE session_id=? AND role='tool'", (sid,)).fetchone()[0]
+    except Exception:
+        return 0
+
+
+@_ttl_cache(30)
+def day_tool_calls(day: str) -> int:
+    from datetime import datetime
+    since = datetime.strptime(day, "%Y-%m-%d").timestamp()
+    try:
+        with closing(core._state_db()) as db:
+            return db.execute("SELECT COUNT(*) FROM messages WHERE role='tool' AND timestamp >= ?", (since,)).fetchone()[0]
+    except Exception:
+        return 0
+
+
 # ------------------------------------------------------------------ правила
 def _provider_rules(g: dict, prov: str, lim: Optional[dict]) -> list[dict]:
     out: list[dict] = []
@@ -178,7 +198,7 @@ def _provider_rules(g: dict, prov: str, lim: Optional[dict]) -> list[dict]:
     return out
 
 
-def evaluate(session_id: str, model: str, parent: str = "") -> list[dict]:
+def evaluate(session_id: str, model: str, parent: str = "", platform: str = "") -> list[dict]:
     st = core.get_settings()
     g = st["guard"]
     if g["mode"] == "off" or snoozed(g):
@@ -186,6 +206,27 @@ def evaluate(session_id: str, model: str, parent: str = "") -> list[dict]:
     prov = provider_of(session_id, model)
     lim = limits_view()
     out = _provider_rules(g, prov, lim) if prov else []
+    # резерв для интерактива: фоновые запуски (cron) не заходят за N% окна подписки
+    reserve = g.get("cron_reserve_percent")
+    if reserve and (platform or "").lower() == "cron" and prov:
+        e = _entry(lim, prov)
+        wins = [w for w in (((e or {}).get("snapshot") or {}).get("windows") or []) if w.get("used_percent") is not None]
+        if (e or {}).get("kind") == "subscription" and wins:
+            w = max(wins, key=lambda x: x["used_percent"])
+            if w["used_percent"] >= reserve:
+                out.append({"rule": "cron_reserve", "scope": "all", "provider": prov,
+                            "text": f"{e['label']}: фоновые запуски остановлены на {w['used_percent']:.0f}% лимита "
+                                    f"(резерв для интерактива: {reserve:g}%)"})
+    tcap, dcap = g.get("session_tool_cap"), g.get("day_tool_cap")
+    if session_id and tcap and session_tool_calls(session_id) >= tcap:
+        out.append({"rule": "tool_cap", "scope": "all", "provider": prov, "session": session_id,
+                    "text": f"Лимит вызовов инструментов на сессию: {session_tool_calls(session_id)} из {tcap:,.0f}".replace(",", " ")})
+    if dcap:
+        from datetime import datetime
+        n = day_tool_calls(datetime.now().strftime("%Y-%m-%d"))
+        if n >= dcap:
+            out.append({"rule": "day_tool_cap", "scope": "all", "provider": prov,
+                        "text": f"Лимит вызовов инструментов за сутки: {n} из {dcap:,.0f}".replace(",", " ")})
     sub = is_subagent(session_id, parent)
     cap = g.get("subagent_token_cap") if sub else g.get("session_token_cap")
     rub_cap = g.get("session_rub_cap")
@@ -226,6 +267,7 @@ def _notify_violations(viol: list[dict], blocked: bool) -> None:
 
 
 _sid_model: dict = {}  # session_id -> модель последнего хода (в pre_tool_call модель не передаётся)
+_sid_platform: dict = {}
 
 
 def on_pre_llm_call(**kw: Any):
@@ -236,8 +278,9 @@ def on_pre_llm_call(**kw: Any):
             if len(_sid_model) > 500:
                 _sid_model.clear()
             _sid_model[sid] = model
+            _sid_platform[sid] = kw.get("platform") or ""
         mode = core.get_settings()["guard"]["mode"]
-        viol = evaluate(sid, model, kw.get("parent_session_id") or "") if mode != "off" else []
+        viol = evaluate(sid, model, kw.get("parent_session_id") or "", kw.get("platform") or "") if mode != "off" else []
         blocking = [v for v in viol if v["scope"] == "all"]
         if viol:
             _notify_violations(viol, blocked=(mode == "block" and bool(blocking)))
@@ -255,7 +298,8 @@ def on_pre_tool_call(**kw: Any):
         if mode != "block":
             return None
         sid = kw.get("session_id") or ""
-        viol = evaluate(sid, kw.get("model") or _sid_model.get(sid, ""), kw.get("parent_session_id") or "")
+        viol = evaluate(sid, kw.get("model") or _sid_model.get(sid, ""), kw.get("parent_session_id") or "",
+                        kw.get("platform") or _sid_platform.get(sid, ""))
         if not viol:
             return None
         tool = kw.get("tool_name") or kw.get("name")
@@ -286,16 +330,19 @@ def chat_notice(sid: str):
         return None
     now = time.time()
     fresh = []
+    crit = False
     for a in _alerts_cached():
         key = (sid, a["id"])
         if now - _chat_sent.get(key, 0) > cfg["cooldown_hours"] * 3600:
             _chat_sent[key] = now
             fresh.append(a["text"])
+            crit = crit or a.get("level") == "crit"
     if len(_chat_sent) > 500:
         _chat_sent.clear()
     if not fresh:
         return None
-    return {"context": "[usage-meter] Кратко сообщи пользователю в начале ответа: " + " | ".join(fresh)}
+    tail = " Заверши текущий шаг, сохрани прогресс (заметки/коммит) и не начинай крупных новых задач." if crit else ""
+    return {"context": "[usage-meter] Кратко сообщи пользователю в начале ответа: " + " | ".join(fresh) + "." + tail}
 
 
 def _state_path():

@@ -167,6 +167,51 @@ function useStats(ctx, range, sid) {
 }
 
 // ---------- карточки лимитов ----------
+function useAnalytics(ctx, range) {
+  return useQuery({ queryKey: [ID, 'analytics', range], queryFn: () => ctx.rest('/analytics?range=' + range),
+    refetchInterval: 120000, retry: 1, staleTime: 60000 })
+}
+function useActivity(ctx) {
+  return useQuery({ queryKey: [ID, 'activity'], queryFn: () => ctx.rest('/activity?days=365'),
+    refetchInterval: 300000, retry: 1, staleTime: 120000 })
+}
+// Уровень яркости ячейки heatmap 0..4 относительно пика
+const heatLevel = (v, peak) => (!v || !peak ? 0 : Math.max(1, Math.min(4, Math.ceil((v * 4) / peak))))
+const heatColor = lvl => (lvl === 0 ? C.line : `color-mix(in srgb, ${C.accent} ${lvl * 25}%, transparent)`)
+
+// Ход агента: токены и запросы текущего/прошлого хода по живой статистике сессии
+function useTurn() {
+  const u = useValue(host.state.focusedUsage)
+  const busy = useValue(host.state.busy)
+  const sid = useValue(host.state.focusedSessionId)
+  const ref = useRef({ base: null, sid: null, last: null })
+  const r = ref.current
+  const total = typeof u?.total === 'number' ? u.total : null
+  const calls = typeof u?.calls === 'number' ? u.calls : 0
+  if (r.sid !== sid) { r.sid = sid; r.base = null; r.last = null }
+  if (busy && !r.base && total != null) r.base = { total, calls }
+  if (!busy && r.base) { if (total != null) r.last = { tokens: total - r.base.total, calls: calls - r.base.calls }; r.base = null }
+  const turn = busy && r.base && total != null ? { tokens: total - r.base.total, calls: calls - r.base.calls } : null
+  return { busy, turn, last: r.last }
+}
+const iterColor = (n, max) => (!max ? C.text2 : n >= max ? C.bad : n >= max * 0.75 ? C.warn : C.text2)
+
+function ProviderNotes({ limits, e }) {
+  const er = limits?.errors?.[e.provider]
+  const bal = e.balance
+  const fx = e.fetch_state
+  return h(Fragment, null,
+    e.peak_now ? h('div', { style: { fontSize: 11, color: C.warn } }, '⚡ сейчас пиковый тариф DeepSeek (×2)') : null,
+    er && er.recent > 0 ? h('div', { style: { fontSize: 11, color: er.recent >= 3 ? C.bad : C.warn } },
+      `⚠ ${er.recent} неудачных запросов за 15 мин` + (er.last ? ` (последняя: ${er.last})` : '')) : null,
+    er && er.day > 0 && !(er.recent > 0) ? h('div', { style: muted() }, `ошибок за сутки: ${er.day}` + (er.last ? ` (${er.last})` : '')) : null,
+    fx ? h('div', { style: muted() }, `обновление лимитов не удалось (×${fx.fail}), повтор через ${dur(fx.retry_in)}`) : null,
+    bal && bal.kind === 'openrouter' && bal.usd ? h('div', { style: { fontSize: 12, marginBottom: 4 } },
+      bal.usd.limit_remaining != null ? ['Остаток лимита ключа: ', h('strong', { key: 'l' }, `$${bal.usd.limit_remaining.toFixed(2)} (≈${rub(bal.rub.limit_remaining)})`), ' · '] : null,
+      `сегодня $${(bal.usd.usage_daily ?? 0).toFixed(2)} · неделя $${(bal.usd.usage_weekly ?? 0).toFixed(2)} · месяц $${(bal.usd.usage_monthly ?? 0).toFixed(2)}`,
+      bal.stale ? h('span', { style: muted() }, ' · устарело') : null) : null)
+}
+
 function LimitCards({ limits, stats, compact }) {
   const mode = useValue(modeAtom)
   const nowMs = useNow()
@@ -198,8 +243,11 @@ function LimitCards({ limits, stats, compact }) {
                 forecastLine(limits, e.provider, w)))),
         e.kind !== 'subscription' && e.balance?.infos?.length
           ? h('div', { style: { fontSize: 12, marginBottom: 4 } }, 'Баланс: ',
-            e.balance.infos.map((b, i) => h('strong', { key: i }, `${b.amount} ${b.currency}` + (b.rub ? ` (≈${rub(b.rub)})` : ''))))
+            e.balance.infos.map((b, i) => h('strong', { key: i }, `${b.amount} ${b.currency}` + (b.rub ? ` (≈${rub(b.rub)})` : '')
+              + (b.granted ? ` · бонус ${b.granted}` : '') + (b.topped_up ? ` · пополнено ${b.topped_up}` : ''))),
+            e.balance.stale ? h('span', { style: muted() }, ' · устарело') : null)
           : null,
+        h(ProviderNotes, { limits, e }),
         !wins.length && e.kind === 'subscription' ? h('div', { style: muted() }, snap?.unavailable_reason || 'нет данных о лимитах') : null,
         e.kind !== 'subscription' && st
           ? h('div', { style: { fontSize: 12, color: C.text2 } }, `${statLabel(stats)}: `, h('strong', null, rub(st.rub)), ` · ${short(st.tokens.total)} ток.`)
@@ -246,8 +294,9 @@ const statLabel = s => ({ session: 'Сессия', '5h': 'За 5 ч', day: 'Се
 
 // ---------- живая статистика сессии (host.state.focusedUsage, без запросов к серверу) ----------
 const ctxColor = p => (p > 95 ? C.bad : p >= 80 ? C.bad : p >= 50 ? C.warn : C.accent)
-function LiveSession() {
+function LiveSession({ maxTurns }) {
   const u = useValue(host.state.focusedUsage)
+  const { turn, last } = useTurn()
   if (!u) return null
   const num = v => typeof v === 'number' && Number.isFinite(v) && v >= 0
   const hasCtx = num(u.context_used) && num(u.context_max) && u.context_max > 0
@@ -257,6 +306,9 @@ function LiveSession() {
     num(u.total) ? h('div', { style: { fontSize: 15, fontWeight: 600 } }, full(u.total) + ' токенов') : null,
     h('div', { style: muted() }, [num(u.input) ? `вх ${short(u.input)}` : null, num(u.output) ? `вых ${short(u.output)}` : null,
       num(u.calls) ? `запросов ${u.calls}` : null].filter(Boolean).join(' · ')),
+    turn ? h('div', { style: { fontSize: 12, color: iterColor(turn.calls, maxTurns) } },
+      `Ход идёт: +${short(turn.tokens)} ток. · запросов ${turn.calls}` + (maxTurns ? ` из ${maxTurns}` : '')) : last
+      ? h('div', { style: muted() }, `Прошлый ход: ${short(last.tokens)} ток. · запросов ${last.calls}`) : null,
     hasCtx ? h('div', { style: { marginTop: 6 } },
       h('div', { style: { display: 'flex', justifyContent: 'space-between', fontSize: 12 } },
         h('span', null, u.context_estimated ? 'Контекст (оценка)' : 'Контекст'), h('strong', null, Math.round(cp) + '%')),
@@ -285,7 +337,7 @@ function Pane({ ctx }) {
     limits.isError ? h('div', { style: { color: C.bad } }, 'Бэкенд плагина недоступен. Добавьте usage-meter в plugins.enabled и перезапустите Hermes.')
       : limits.isPending ? h('div', { style: muted() }, 'Загрузка…')
         : h(Fragment, null, h(GuardBar, { ctx, limits: limits.data, onChange: () => limits.refetch() }), h(Alerts, { limits: limits.data }), h(LimitCards, { limits: limits.data, stats: day.data, compact: true }), h(Budgets, { limits: limits.data })),
-    h(LiveSession, null),
+    h(LiveSession, { maxTurns: limits.data?.agent_max_turns }),
     sid && ses.data ? h('div', { style: box() },
       h('div', { style: muted() }, 'Эта сессия (с субагентами)'),
       h('div', { style: { fontSize: 15, fontWeight: 600 } }, full(ses.data.totals.tokens.total) + ' токенов'),
@@ -310,6 +362,8 @@ function Chip({ ctx }) {
   const mode = useValue(modeAtom)
   const nowMs = useNow(30000)
   const busy = useValue(host.state.busy)
+  const live = useValue(host.state.focusedUsage)
+  const { turn } = useTurn()
   const qc = useQueryClient()
   const [open, setOpen] = useState(false)
   const prev = useRef({ busy: false, at: 0 })
@@ -353,7 +407,11 @@ function Chip({ ctx }) {
       const risky = (limits.data?.forecast || []).some(f => f.provider === e.provider && f.run_out_before_reset)
       const sp = w => Math.round(shownPct(w.used_percent, mode))
       parts.push({ text: `${short_}${mode === 'left' ? ' ост.' : ''} ${sp(five)}%` + (wk && wk !== five ? `·${sp(wk)}%` : '') + (risky ? ' ⚠' : ''), color: chipColor(wins, wk) })
-      tip.push(`${e.label}: ` + wins.map(w => `${winName(w.label)} ${Math.round(w.used_percent)}% израсходовано (сброс через ${dur(w.resets_at - nowMs / 1000)})`).join('; '))
+      tip.push(`${e.label}: ` + wins.map(w => {
+        const f = (limits.data?.forecast || []).find(x => x.provider === e.provider && x.window === w.label && x.reliable)
+        return `${winName(w.label)} ${Math.round(w.used_percent)}% израсходовано (сброс через ${dur(w.resets_at - nowMs / 1000)})` +
+          (f ? `, темп ${f.rate_per_hour.toFixed(1)}%/ч → к сбросу ≈${Math.min(100, Math.round(f.projected_at_reset))}%` : '')
+      }).join('; '))
     } else if (e.kind !== 'subscription') {
       const st = day.data?.providers?.find(p => p.provider === e.provider)
       const r_ = st ? st.rub : 0
@@ -361,6 +419,17 @@ function Chip({ ctx }) {
       tip.push(`${e.label}: сегодня ${rub(r_)}, ${full(st ? st.tokens.total : 0)} токенов`)
     }
   }
+  for (const [prov, er] of Object.entries(limits.data?.errors || {})) {
+    if (er.recent > 0) {
+      parts.push({ text: `⚡${prov.split('-')[0].slice(0, 8)}×${er.recent}`, color: er.recent >= 3 ? C.bad : C.warn })
+      tip.push(`${prov}: ${er.recent} неудачных запросов за 15 мин (${er.last || 'ошибка'})`)
+    }
+  }
+  const cpx = typeof live?.context_percent === 'number' ? live.context_percent
+    : (live?.context_max > 0 ? (live.context_used / live.context_max) * 100 : null)
+  if (cpx != null && cpx >= 70) parts.push({ text: `Ctx ${Math.round(cpx)}%`, color: ctxColor(cpx) })
+  const maxT = limits.data?.agent_max_turns
+  if (turn && maxT) parts.push({ text: `⟳ ${turn.calls}/${maxT}`, color: iterColor(turn.calls, maxT) })
   const gd = limits.data?.guard
   if (gd && gd.mode !== 'off') parts.push({ text: gd.snoozed ? '🛡⏸' : gd.violations?.length ? '🛡⛔' : '🛡', color: gd.violations?.length && !gd.snoozed ? C.bad : C.text3 })
   if (limits.isError) return h('span', { style: { fontSize: 11, color: C.text4, padding: '0 6px' } }, 'usage: н/д')
@@ -378,7 +447,7 @@ function Chip({ ctx }) {
         h(Alerts, { limits: limits.data }),
         h(LimitCards, { limits: limits.data, stats: day.data, compact: true }),
         h(Budgets, { limits: limits.data }),
-        h(LiveSession, null),
+        h(LiveSession, { maxTurns: limits.data?.agent_max_turns }),
         h(ModeToggle, null),
         h('button', { type: 'button', style: { ...btn, alignSelf: 'flex-start' }, onClick: () => { setOpen(false); host.navigate('/usage') } }, 'Полная статистика →'))))
 }
@@ -535,6 +604,7 @@ function Settings({ ctx, limits, onSaved }) {
     toast: ch.toast !== false, os: !!ch.os, tg: !!ch.telegram, chat: !!ch.chat, tgid: a.telegram?.chat_id || '',
     mode: g.mode || 'off', stopAll: txt(g.stop_all_percent), stopDel: txt(g.stop_delegation_percent),
     budgetBlock: g.budget_block !== false, sCap: txt(g.session_token_cap), subCap: txt(g.subagent_token_cap), rubCap: txt(g.session_rub_cap),
+    toolCap: txt(g.session_tool_cap), dayTool: txt(g.day_tool_cap), cronRes: txt(g.cron_reserve_percent),
     prices: JSON.stringify(s.prices || {})
   }))
   const [msg, setMsg] = useState('')
@@ -553,7 +623,8 @@ function Settings({ ctx, limits, onSaved }) {
           channels: { toast: f.toast, os: f.os, telegram: f.tg, chat: f.chat }, telegram: { chat_id: f.tgid.trim() } },
         guard: { mode: f.mode, stop_all_percent: numOrNull(f.stopAll), stop_delegation_percent: numOrNull(f.stopDel),
           budget_block: f.budgetBlock, session_token_cap: numOrNull(f.sCap), subagent_token_cap: numOrNull(f.subCap),
-          session_rub_cap: numOrNull(f.rubCap) },
+          session_rub_cap: numOrNull(f.rubCap), session_tool_cap: numOrNull(f.toolCap), day_tool_cap: numOrNull(f.dayTool),
+          cron_reserve_percent: numOrNull(f.cronRes) },
         prices } })
       setMsg('✓ Сохранено'); onSaved && onSaved(st)
     } catch (e) { setMsg('Ошибка: ' + (e && e.message ? e.message : e)) }
@@ -588,7 +659,10 @@ function Settings({ ctx, limits, onSaved }) {
       h(Field, { label: 'Остановить API при превышении бюджета' }, chk('budgetBlock')),
       h(Field, { label: 'Лимит токенов на сессию', hint: 'без чтения кэша' }, num('sCap')),
       h(Field, { label: 'Лимит токенов на субагента', hint: 'без чтения кэша' }, num('subCap')),
-      h(Field, { label: 'Лимит расхода на сессию, ₽', hint: 'только API' }, num('rubCap'))),
+      h(Field, { label: 'Лимит расхода на сессию, ₽', hint: 'только API' }, num('rubCap')),
+      h(Field, { label: 'Лимит вызовов инструментов на сессию' }, num('toolCap')),
+      h(Field, { label: 'Лимит вызовов инструментов за сутки' }, num('dayTool')),
+      h(Field, { label: 'Резерв для интерактива: cron/фон не выше, %', hint: 'фоновые запуски останавливаются при N% лимита подписки' }, num('cronRes'))),
     h(Group, { title: '💰 Бюджет и курс' },
       h(Field, { label: 'Бюджет API на день, ₽' }, num('day')),
       h(Field, { label: 'Бюджет API на месяц, ₽' }, num('month')),
@@ -613,6 +687,90 @@ function GuardBar({ ctx, limits, onChange }) {
       g.snoozed ? h('button', { type: 'button', style: btn, onClick: () => act(0) }, 'Включить')
         : viol.length ? h('button', { type: 'button', style: btn, onClick: () => act(60) }, 'Приостановить на 1 ч') : null),
     !g.snoozed ? viol.map((v, i) => h('div', { key: i }, '🛑 ' + v.text)) : null)
+}
+
+const WD = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс']
+
+function Heatmap({ days }) {
+  if (!days?.length) return null
+  const first = new Date(days[0].d + 'T00:00:00')
+  const off = (first.getDay() + 6) % 7
+  const peak = Math.max(...days.map(x => x.tokens), 1)
+  const cell = 12, gap = 2
+  const weeks = Math.ceil((days.length + off) / 7)
+  return h('div', { style: { overflowX: 'auto' } },
+    h('svg', { width: weeks * (cell + gap), height: 7 * (cell + gap), style: { display: 'block' } },
+      days.map((x, i) => {
+        const idx = i + off
+        return h('rect', { key: x.d, x: Math.floor(idx / 7) * (cell + gap), y: (idx % 7) * (cell + gap), width: cell, height: cell, rx: 2,
+          fill: heatColor(heatLevel(x.tokens, peak)) }, h('title', null, `${x.d}: ${short(x.tokens)} ток., сообщений ${x.msgs}`))
+      })))
+}
+
+function MiniBars({ values, labels }) {
+  const max = Math.max(...values, 1)
+  return h('div', { style: { display: 'flex', alignItems: 'flex-end', gap: 3, height: 60 } },
+    values.map((v, i) => h('div', { key: i, title: `${labels[i]}: ${v}`, style: { flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2 } },
+      h('div', { style: { width: '100%', height: Math.max(1, (v / max) * 44), background: C.accent, opacity: v ? 0.85 : 0.2, borderRadius: 2 } }),
+      h('span', { style: { fontSize: 9, color: C.text3 } }, labels[i]))))
+}
+
+function ActivitySection({ ctx }) {
+  const q = useActivity(ctx)
+  const a = q.data
+  if (!a) return null
+  return h(Section, { title: 'Активность (365 дней)' },
+    h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+      h(Stat, { label: 'Текущая серия дней', value: a.streak }),
+      h(Stat, { label: 'Лучшая серия', value: a.longest_streak }),
+      h(Stat, { label: 'Активных дней', value: a.active_days }),
+      h(Stat, { label: 'Самый тяжёлый день', value: a.best_day ? short(a.best_day.tokens) : '—', sub: a.best_day ? a.best_day.d : '' }),
+      h(Stat, { label: 'Самый активный час', value: a.best_hour != null ? String(a.best_hour).padStart(2, '0') + ':00' : '—' })),
+    h(Heatmap, { days: a.days }),
+    h('div', { style: { display: 'flex', gap: 16, flexWrap: 'wrap' } },
+      h('div', { style: { flex: '2 1 360px' } }, h('div', { style: muted() }, 'По часам суток (сообщения)'),
+        h(MiniBars, { values: a.hours, labels: a.hours.map((_, i) => (i % 3 === 0 ? String(i) : '')) })),
+      h('div', { style: { flex: '1 1 200px' } }, h('div', { style: muted() }, 'По дням недели'),
+        h(MiniBars, { values: a.weekdays, labels: WD }))))
+}
+
+function ModelsTable({ models, limits }) {
+  const kind = {}
+  for (const e of limits?.providers || []) kind[e.provider] = e.kind
+  const f1 = v => (v == null ? '—' : v.toFixed(1))
+  return h('div', { style: { overflowX: 'auto' } }, h('table', { style: { borderCollapse: 'collapse', width: '100%' } },
+    h('thead', null, h('tr', null, h('th', { style: { ...TH, ...TL } }, 'Модель'),
+      ['Запросы', 'Ток./запрос', 'Кэш', 'Ток/с', 'TTFT p50/p90', 'Ошибки', 'Цена'].map(x => h('th', { key: x, style: TH }, x)))),
+    h('tbody', null, models.map(m => h('tr', { key: m.provider + m.model, style: { borderTop: `1px solid ${C.line}` } },
+      h('td', { style: { ...TD, ...TL } }, m.model, h('span', { style: muted({ marginLeft: 6 }) }, m.provider)),
+      h('td', { style: TD }, full(m.calls)), h('td', { style: TD }, short(m.tokens_per_call)),
+      h('td', { style: TD }, m.cache_hit == null ? '—' : Math.round(m.cache_hit) + '%'),
+      h('td', { style: TD }, f1(m.tps)),
+      h('td', { style: TD }, m.ttft_p50 == null ? '—' : `${m.ttft_p50.toFixed(1)}/${(m.ttft_p90 ?? 0).toFixed(1)} с`),
+      h('td', { style: { ...TD, color: m.errors ? C.warn : undefined } }, m.errors || '—'),
+      h('td', { style: TD, title: kind[m.provider] === 'subscription' ? 'Оценка по тарифам API; по подписке вы столько не платите' : '' },
+        m.rub_est == null ? '—' : kind[m.provider] === 'subscription' ? `≈${rub(m.rub_est)} API-экв.` : rub(m.rub_est)))))))
+}
+
+function AnalyticsSection({ ctx, range, limits }) {
+  const q = useAnalytics(ctx, range === 'session' ? 'day' : range)
+  const b = q.data
+  if (!b) return q.isError ? h('div', { style: muted() }, 'Аналитика недоступна (обновите серверную часть плагина).') : null
+  const c = b.cache
+  return h(Fragment, null,
+    c && c.hit_percent != null ? h(Section, { title: 'Кэш промптов' }, h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+      h(Stat, { label: 'Доля чтения из кэша', value: Math.round(c.hit_percent) + '%', sub: `${short(c.cache_read)} токенов` }),
+      h(Stat, { label: 'Кэш сэкономил', value: rub(c.saved_rub), sub: 'по тарифам API (для подписок — условно)' }))) : null,
+    b.models?.length ? h(Section, { title: 'Сравнение моделей' }, h(ModelsTable, { models: b.models, limits })) : null,
+    h('div', { style: { display: 'flex', gap: 16, flexWrap: 'wrap' } },
+      b.tools?.length ? h('div', { style: { flex: '1 1 320px' } }, h(Section, { title: 'Инструменты агента' },
+        b.tools.slice(0, 12).map(t => h('div', { key: t.tool, style: { display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 } },
+          h('span', { style: { width: 130, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, t.tool),
+          h(Bar, { value: (t.calls / b.tools[0].calls) * 100, color: C.accent }), h('span', { style: { width: 60, textAlign: 'right' } }, full(t.calls)))))) : null,
+      b.aux?.tasks?.length ? h('div', { style: { flex: '1 1 320px' } }, h(Section, { title: 'Фоновые задачи Hermes' },
+        h('div', { style: muted() }, `${short(b.aux.aux_tokens)} токенов фоном против ${short(b.aux.main_tokens)} в основных ходах`),
+        b.aux.tasks.slice(0, 8).map(t => h('div', { key: t.task, style: { display: 'flex', justifyContent: 'space-between', fontSize: 12 } },
+          h('span', null, t.task), h('span', { style: { color: C.text3 } }, `${short(t.tokens)} · ${full(t.calls)} вызовов`))))) : null))
 }
 
 function Section({ title, children, right }) {
@@ -684,6 +842,8 @@ function Page({ ctx }) {
           h(Bar, { value: (pr.tokens.total / (stats.by_project[0].tokens.total || 1)) * 100, color: C.accent }),
           h('span', { style: { width: 110, textAlign: 'right' } }, short(pr.tokens.total) + ' ток.'),
           h('span', { style: { width: 80, textAlign: 'right', color: C.text3 } }, pr.rub > 0.005 ? rub(pr.rub) : ''))))) : null,
+      h(AnalyticsSection, { ctx, range: eff, limits: limits.data }),
+      h(ActivitySection, { ctx }),
       h(Section, { title: 'Сессии и субагенты' }, h(SessionTable, { stats })),
       h('div', { style: muted() },
         '≈ — оценка: доля лимита считается по весу токенов и калибруется по текущим окнам провайдера (включая использование вне Hermes). ' +
@@ -708,5 +868,5 @@ export default {
 
 // Для автотестов (node --test): чистые функции без React/SDK
 if (typeof globalThis !== 'undefined' && globalThis.__UM_TEST__) {
-  globalThis.__UM_TEST__.fns = { weekColor, chipColor, rpcLimits, expired, shownPct, dur, short, rub, winName, C }
+  globalThis.__UM_TEST__.fns = { weekColor, chipColor, rpcLimits, expired, shownPct, dur, short, rub, winName, C, heatLevel, iterColor }
 }

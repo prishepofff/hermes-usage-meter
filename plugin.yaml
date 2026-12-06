@@ -1,9 +1,10 @@
 name: usage-meter
-version: "0.4.1"
+version: "0.5.0"
 description: Лимиты подписок (Claude/ChatGPT/…), токены и рубли по API, защита от перерасхода, уведомления. Виджет в панели и полная статистика (сессия / 5ч / день / неделя / месяц, субагенты).
 author: djn
 provides_hooks:
   - post_api_request
   - post_auxiliary_call
+  - api_request_error
   - pre_llm_call
   - pre_tool_call

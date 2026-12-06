@@ -88,3 +88,19 @@ def guard_snooze(body: dict[str, Any] = Body(...)):
 def telegram_test():
     ok, err = _core().guard().send_telegram("✅ usage-meter: тестовое уведомление")
     return {"ok": ok, "error": err}
+
+
+@router.get("/analytics")
+def analytics(range: str = Query("week", pattern="^(5h|day|week|month|year|all)$")):
+    try:
+        return _core().analytics().bundle(range)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(503, f"analytics unavailable: {exc}") from exc
+
+
+@router.get("/activity")
+def activity(days: int = Query(365, ge=7, le=730)):
+    try:
+        return _core().analytics().activity(days)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(503, f"activity unavailable: {exc}") from exc

@@ -82,3 +82,19 @@ test('форматирование', () => {
   assert.match(F.short(2500000), /млн/)
   assert.match(F.rub(1234.5), /₽/)
 })
+
+test('heatmap: уровни 0..4 относительно пика', () => {
+  assert.equal(F.heatLevel(0, 100), 0)
+  assert.equal(F.heatLevel(1, 100), 1)
+  assert.equal(F.heatLevel(50, 100), 2)
+  assert.equal(F.heatLevel(100, 100), 4)
+  assert.equal(F.heatLevel(500, 100), 4)
+  assert.equal(F.heatLevel(5, 0), 0)
+})
+
+test('счётчик итераций хода: цвет по доле от потолка', () => {
+  assert.equal(F.iterColor(10, 60), F.C.text2)
+  assert.equal(F.iterColor(45, 60), F.C.warn)
+  assert.equal(F.iterColor(60, 60), F.C.bad)
+  assert.equal(F.iterColor(99, null), F.C.text2)
+})
