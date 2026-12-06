@@ -53,7 +53,12 @@ def _limits_command(raw_args: str = "", **_):
         return f"usage-meter: ошибка: {exc}"
 
 
+def _llm_execution(**kwargs):
+    return _core().guard().on_llm_execution(**kwargs)
+
+
 def register(ctx):
+    ctx.register_middleware("llm_execution", _llm_execution)
     ctx.register_hook("post_api_request", _on_api_call)
     ctx.register_hook("post_auxiliary_call", _on_api_call)
     ctx.register_hook("api_request_error", _on_api_error)

@@ -349,6 +349,58 @@ class GuardTests(Base):
         self.assertIn("включена", self.g.command("resume"))
         self.assertIn("Команды", self.g.command("wat"))
 
+    def test_execution_gate_blocks_each_response_shape(self):
+        self.c.save_settings({"guard": {"mode": "block", "stop_all_percent": 60}})
+        self.set_limits(70)
+        calls = []
+        for mode in ("chat_completions", "anthropic_messages", "codex_responses"):
+            r = self.g.on_llm_execution(next_call=lambda req: calls.append(req), request={},
+                                        session_id="s1", model="claude-sonnet-5-5",
+                                        provider="anthropic", api_mode=mode)
+            self.assertTrue(r.usage_guard_blocked)
+        self.assertEqual(calls, [])
+
+    def test_execution_gate_through_hermes_middleware_chain(self):
+        from hermes_cli.middleware import run_llm_execution_middleware
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        self.c.save_settings({"guard": {"mode": "block", "stop_all_percent": 60}})
+        self.set_limits(70)
+        calls = []
+        manager = SimpleNamespace(_middleware={"llm_execution": [self.g.on_llm_execution]})
+        with patch("hermes_cli.plugins._delivery_manager", return_value=manager):
+            for mode in ("chat_completions", "anthropic_messages", "codex_responses"):
+                response = run_llm_execution_middleware({}, lambda req: calls.append(req),
+                    session_id="s1", model="claude-sonnet-5-5", provider="anthropic", api_mode=mode)
+                self.assertTrue(response.usage_guard_blocked)
+                if mode == "chat_completions":
+                    self.assertIn("запрос не отправлен", response.choices[0].message.content)
+                elif mode == "anthropic_messages":
+                    self.assertIn("запрос не отправлен", response.content[0].text)
+                else:
+                    self.assertIn("запрос не отправлен", response.output_text)
+        self.assertEqual(calls, [])
+
+    def test_stale_snapshot_and_expired_window_do_not_block(self):
+        self.c.save_settings({"guard": {"mode": "block", "stop_all_percent": 60, "cron_reserve_percent": 60}})
+        self.set_limits(90)
+        snap = self.c._limits_cache["data"]["providers"][0]["snapshot"]
+        snap["fetched_at"] = time.time() - self.g.LIMITS_MAX_AGE - 1
+        self.assertEqual(self.g.evaluate("s1", "claude-sonnet-5-5", platform="cron"), [])
+        snap["fetched_at"] = time.time()
+        snap["windows"][0]["resets_at"] = time.time() - 1
+        self.assertEqual(self.g.evaluate("s1", "claude-sonnet-5-5", platform="cron"), [])
+
+    def test_execution_gate_off_passes_once_and_propagates_error(self):
+        self.c.save_settings({"guard": {"mode": "off"}})
+        calls = []
+        def dispatch(req):
+            calls.append(req)
+            raise RuntimeError("provider error")
+        with self.assertRaises(RuntimeError):
+            self.g.on_llm_execution(next_call=dispatch, request={"x": 1})
+        self.assertEqual(calls, [{"x": 1}])
+
     def test_tool_call_caps(self):
         self.c.save_settings({"guard": {"mode": "block", "session_tool_cap": 5}})
         v = self.g.evaluate("s1", "claude-sonnet-5-5")

@@ -175,8 +175,11 @@ def _provider_rules(g: dict, prov: str, lim: Optional[dict]) -> list[dict]:
     e = _entry(lim, prov)
     kind = (e or {}).get("kind")
     label = (e or {}).get("label") or prov
-    if kind == "subscription":
-        wins = [w for w in ((e.get("snapshot") or {}).get("windows") or []) if w.get("used_percent") is not None]
+    snapshot = (e or {}).get("snapshot") or {}
+    fetched_at = snapshot.get("fetched_at")
+    if kind == "subscription" and isinstance(fetched_at, (int, float)) and 0 <= time.time() - fetched_at <= LIMITS_MAX_AGE:
+        wins = [w for w in (snapshot.get("windows") or []) if w.get("used_percent") is not None
+                and (not w.get("resets_at") or w["resets_at"] > time.time())]
         if wins:
             w = max(wins, key=lambda x: x["used_percent"])
             pct = w["used_percent"]
@@ -198,19 +201,23 @@ def _provider_rules(g: dict, prov: str, lim: Optional[dict]) -> list[dict]:
     return out
 
 
-def evaluate(session_id: str, model: str, parent: str = "", platform: str = "") -> list[dict]:
+def evaluate(session_id: str, model: str, parent: str = "", platform: str = "", provider: str = "") -> list[dict]:
     st = core.get_settings()
     g = st["guard"]
     if g["mode"] == "off" or snoozed(g):
         return []
-    prov = provider_of(session_id, model)
+    prov = provider or provider_of(session_id, model)
     lim = limits_view()
     out = _provider_rules(g, prov, lim) if prov else []
     # резерв для интерактива: фоновые запуски (cron) не заходят за N% окна подписки
     reserve = g.get("cron_reserve_percent")
     if reserve and (platform or "").lower() == "cron" and prov:
         e = _entry(lim, prov)
-        wins = [w for w in (((e or {}).get("snapshot") or {}).get("windows") or []) if w.get("used_percent") is not None]
+        snap = (e or {}).get("snapshot") or {}
+        fetched = snap.get("fetched_at")
+        wins = [w for w in (snap.get("windows") or []) if w.get("used_percent") is not None
+                and (not w.get("resets_at") or w["resets_at"] > time.time())] if (
+                    isinstance(fetched, (int, float)) and 0 <= time.time() - fetched <= LIMITS_MAX_AGE) else []
         if (e or {}).get("kind") == "subscription" and wins:
             w = max(wins, key=lambda x: x["used_percent"])
             if w["used_percent"] >= reserve:
@@ -253,6 +260,43 @@ def status() -> dict:
         for e in (lim or {}).get("providers", []):
             viol += _provider_rules(g, e["provider"], lim)
     return {"mode": g["mode"], "snoozed": snoozed(g), "snooze_until": g.get("snooze_until"), "violations": viol}
+
+
+# ------------------------------------------------------------------ блокировка перед отправкой провайдеру
+def _blocked_response(mode: str, model: str, text: str):
+    from types import SimpleNamespace as NS
+    if mode == "codex_responses":
+        return NS(usage_guard_blocked=True, id="usage-meter-block", object="response", created_at=int(time.time()),
+                  model=model, status="completed", output=[{"type": "message", "role": "assistant",
+                  "content": [{"type": "output_text", "text": text}]}], output_text=text)
+    if mode == "anthropic_messages":
+        return NS(usage_guard_blocked=True, id="usage-meter-block", model=model, role="assistant",
+                  content=[NS(type="text", text=text)], stop_reason="end_turn",
+                  usage=NS(input_tokens=0, output_tokens=0))
+    return NS(usage_guard_blocked=True, id="usage-meter-block", object="chat.completion", created=int(time.time()),
+              model=model, choices=[NS(index=0, finish_reason="stop",
+              message=NS(role="assistant", content=text, tool_calls=None))],
+              usage=NS(prompt_tokens=0, completion_tokens=0, total_tokens=0,
+                       prompt_tokens_details=None, completion_tokens_details=None))
+
+
+def on_llm_execution(**kw: Any):
+    """Проверка каждого основного запроса; не перехватывает вспомогательные вызовы Hermes."""
+    next_call, request = kw["next_call"], kw.get("request")
+    try:
+        mode = core.get_settings()["guard"]["mode"]
+        if mode == "block":
+            hits = evaluate(kw.get("session_id") or "", kw.get("model") or "",
+                            kw.get("parent_session_id") or "", kw.get("platform") or "",
+                            kw.get("provider") or "")
+            hits = [v for v in hits if v.get("scope") == "all"]
+            if hits:
+                _notify_violations(hits, True)
+                text = "🛑 usage-meter: запрос не отправлен. " + "; ".join(v["text"] for v in hits)
+                return _blocked_response(kw.get("api_mode"), kw.get("model") or "", text)
+    except Exception:
+        log.exception("usage-meter: ошибка проверки перед запросом; запрос будет продолжен")
+    return next_call(request)
 
 
 # ------------------------------------------------------------------ хуки
