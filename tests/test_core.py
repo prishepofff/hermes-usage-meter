@@ -55,6 +55,7 @@ class Base(unittest.TestCase):
             {"provider": "anthropic", "label": "Claude", "kind": "subscription", "snapshot": None},
             {"provider": "plusvibe", "label": "DeepSeek", "kind": "api", "snapshot": None}]})
         self.c._shared_limits_path().unlink(missing_ok=True)
+        self.c._bg_refresh = lambda: None  # фоновые потоки не должны писать в каталог, который тест удаляет
 
     def tearDown(self):
         self.tmp.cleanup()

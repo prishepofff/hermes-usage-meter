@@ -983,7 +983,8 @@ _settings_cache: dict = {"mtime": None, "data": None}
 def get_settings() -> dict:
     p = data_dir() / "config.json"
     try:
-        mt = p.stat().st_mtime_ns
+        stt = p.stat()
+        mt = (stt.st_mtime_ns, stt.st_ino, stt.st_size)  # inode меняется при атомарной замене файла — mtime один его не ловит
     except OSError:
         mt = None
     if _settings_cache["data"] is not None and _settings_cache["mtime"] == mt:
@@ -1034,6 +1035,7 @@ def save_settings(patch: dict) -> dict:
             (data_dir() / f).unlink()
         except FileNotFoundError:
             pass
+    _settings_cache["data"] = None
     _limits_cache["ts"] = 0.0  # пороги/бюджеты изменились — пересчитать
     return get_settings()
 
