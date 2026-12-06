@@ -292,9 +292,24 @@ def _load_prov_state() -> dict:
         return {}
 
 
+def _hermes_cached(provider: str, max_age: float = 150.0) -> Optional[dict]:
+    try:
+        from agent.account_usage_cache import cached_account_usage, snapshot_is_stale
+        snap = cached_account_usage(provider)
+        if snap and not snapshot_is_stale(snap) and time.time() - snap.fetched_at.timestamp() < max_age:
+            ser = _ser_snapshot(provider, snap)
+            return ser if ser["windows"] else None
+    except Exception:
+        log.debug("usage-meter: hermes account cache unavailable", exc_info=True)
+    return None
+
+
 def _fetch_cached(provider: str) -> Optional[dict]:
     """Запрос лимитов с общим на все процессы интервалом и экспоненциальной паузой после сбоя (429 и т.п.).
     Пока пауза не истекла, отдаём последний удачный снимок (он помечается устаревшим выше по стеку)."""
+    shared = _hermes_cached(provider)
+    if shared:  # Hermes сам недавно получил эти лимиты (после хода / в выборе модели) — лишний запрос к API не нужен
+        return shared
     st_all = _load_prov_state()
     st = st_all.get(provider, {})
     now = time.time()

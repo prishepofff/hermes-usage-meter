@@ -1,7 +1,7 @@
 // usage-meter — десктопная часть: статус-бар, компактная панель, страница «Расход».
 // Данные берёт у бэкенда плагина (/api/plugins/usage-meter/*). Без сборки, только createElement.
-import { host, useQuery, useValue, ROUTES_AREA, SIDEBAR_NAV_AREA, PALETTE_AREA, STATUSBAR_AREAS } from '@hermes/plugin-sdk'
-import { createElement as h, useState, useMemo, useEffect, Fragment } from 'react'
+import { host, useQuery, useQueryClient, useValue, atom, Popover, PopoverTrigger, PopoverContent, ROUTES_AREA, SIDEBAR_NAV_AREA, PALETTE_AREA, STATUSBAR_AREAS } from '@hermes/plugin-sdk'
+import { createElement as h, useState, useMemo, useEffect, useRef, Fragment } from 'react'
 
 const ID = 'usage-meter'
 const RANGES = [
@@ -62,6 +62,43 @@ function weekColor(w) {
   return null
 }
 const winColor = w => (isWeek(w) ? weekColor(w) || C.accent : barColor(w?.used_percent || 0))
+// Режим показа процентов: «used» — израсходовано, «left» — осталось (запоминается в хранилище плагина)
+const modeAtom = atom('used')
+let _ctx = null
+function setMode(m) { modeAtom.set(m); try { _ctx && _ctx.storage.set('mode', m) } catch (e) { /* ignore */ } }
+const shownPct = (p, mode) => (p == null ? null : mode === 'left' ? Math.max(0, 100 - p) : p)
+const modeWord = mode => (mode === 'left' ? 'осталось' : 'израсходовано')
+
+// Часы для живых обратных отсчётов (обновляются сами, без перезапроса данных)
+function useNow(ms = 30000) {
+  const [n, setN] = useState(() => Date.now())
+  useEffect(() => { const t = setInterval(() => setN(Date.now()), ms); return () => clearInterval(t) }, [ms])
+  return n
+}
+
+// Окно лимита уже сбросилось, а новый снимок ещё не пришёл — старые проценты показывать нельзя
+const expired = (w, nowMs = Date.now()) => Boolean(w?.resets_at && w.resets_at * 1000 < nowMs - 30000)
+
+// Лимиты из самого Hermes (RPC model.options): работают без серверной части плагина; поддерживает пулы аккаунтов
+function rpcLimits(catalog, nowSec = Date.now() / 1000) {
+  const out = []
+  for (const p of catalog?.providers || []) {
+    const u = p.usage
+    if (!u) continue
+    const base = p.name || p.label || p.slug
+    const groups = u.accounts?.length
+      ? u.accounts.map(a => ({ id: p.slug + ':' + (a.id || a.label), label: `${base} · ${a.label || a.id}`, windows: a.windows }))
+      : [{ id: p.slug, label: base, windows: u.windows }]
+    for (const g of groups) {
+      const wins = (g.windows || [])
+        .filter(w => (!w.scope || w.scope === 'account') && typeof w.used_percent === 'number' && w.used_percent >= 0 && w.used_percent <= 100)
+        .map(w => { const ra = w.resets_at ? Date.parse(w.resets_at) / 1000 : null; return { label: w.label, used_percent: w.used_percent, resets_at: Number.isFinite(ra) ? ra : null, resets_in: Number.isFinite(ra) ? ra - nowSec : null, detail: null } })
+      if (wins.length) out.push({ provider: g.id, label: g.label, kind: 'subscription', stale: false, snapshot: { windows: wins, plan: null, details: [], fetched_at: nowSec } })
+    }
+  }
+  return { fetched_at: nowSec, providers: out, source: 'rpc', forecast: [], alerts: [], budgets: {}, guard: null, settings: null }
+}
+
 function winName(label) {
   const l = (label || '').toLowerCase()
   if (l.includes('week')) return l.includes('opus') || l.includes('sonnet') ? 'Неделя · ' + label.replace(/.*(opus|sonnet).*/i, '$1') : 'Недельный лимит'
@@ -106,10 +143,19 @@ function Stat({ label, value, sub }) {
 
 // ---------- данные ----------
 function useLimits(ctx) {
-  return useQuery({
-    queryKey: [ID, 'limits'], queryFn: () => ctx.rest('/limits'),
+  const connection = useValue(host.state.connectionId)
+  const gateway = useValue(host.state.gateway)
+  const q = useQuery({
+    queryKey: [ID, 'limits', connection], queryFn: () => ctx.rest('/limits'),
     refetchInterval: 60000, retry: 1, staleTime: 30000
   })
+  // Серверной части нет/сломана — берём лимиты из Hermes напрямую (только подписки, без прогноза/защиты/истории)
+  const rpc = useQuery({
+    queryKey: [ID, 'rpc', connection], enabled: q.isError && gateway === 'open',
+    queryFn: () => host.request('model.options', {}), refetchInterval: 60000, retry: false, staleTime: 30000
+  })
+  if (!q.data && q.isError && rpc.data) return { ...q, data: rpcLimits(rpc.data), isError: false, isFallback: true }
+  return q
 }
 function useStats(ctx, range, sid) {
   return useQuery({
@@ -122,6 +168,8 @@ function useStats(ctx, range, sid) {
 
 // ---------- карточки лимитов ----------
 function LimitCards({ limits, stats, compact }) {
+  const mode = useValue(modeAtom)
+  const nowMs = useNow()
   const provs = limits?.providers ?? []
   const statBy = {}
   for (const p of stats?.providers ?? []) statBy[p.provider] = p
@@ -139,12 +187,15 @@ function LimitCards({ limits, stats, compact }) {
           h('div', { key: i, style: { marginBottom: 6 } },
             h('div', { style: { display: 'flex', justifyContent: 'space-between', fontSize: 12 } },
               h('span', { style: { color: C.text2 } }, winName(w.label)),
-              h('span', { style: { fontWeight: 600 } }, w.used_percent == null ? '—' : Math.round(w.used_percent) + '%')),
-            h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } }, h(Bar, { value: w.used_percent, color: winColor(w) })),
-            h('div', { style: muted() }, w.resets_at
-              ? `сброс через ${dur(w.resets_at - Date.now() / 1000)} · ${clock(w.resets_at)}`
-              : (w.detail || '')),
-            forecastLine(limits, e.provider, w))),
+              h('span', { style: { fontWeight: 600 } }, expired(w, nowMs) ? '—' : w.used_percent == null ? '—' : Math.round(shownPct(w.used_percent, mode)) + '%' + (mode === 'left' ? ' ост.' : ''))),
+            expired(w, nowMs)
+              ? h('div', { style: muted() }, 'лимит обновился — ждём свежие данные')
+              : h(Fragment, null,
+                h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } }, h(Bar, { value: shownPct(w.used_percent, mode), color: winColor(w) })),
+                h('div', { style: muted() }, w.resets_at
+                  ? `сброс через ${dur(w.resets_at - nowMs / 1000)} · ${clock(w.resets_at)}`
+                  : (w.detail || '')),
+                forecastLine(limits, e.provider, w)))),
         e.kind !== 'subscription' && e.balance?.infos?.length
           ? h('div', { style: { fontSize: 12, marginBottom: 4 } }, 'Баланс: ',
             e.balance.infos.map((b, i) => h('strong', { key: i }, `${b.amount} ${b.currency}` + (b.rub ? ` (≈${rub(b.rub)})` : ''))))
@@ -193,6 +244,33 @@ function Alerts({ limits }) {
 
 const statLabel = s => ({ session: 'Сессия', '5h': 'За 5 ч', day: 'Сегодня', week: 'За 7 дн', month: 'За 30 дн' }[s?.range] || '')
 
+// ---------- живая статистика сессии (host.state.focusedUsage, без запросов к серверу) ----------
+const ctxColor = p => (p > 95 ? C.bad : p >= 80 ? C.bad : p >= 50 ? C.warn : C.accent)
+function LiveSession() {
+  const u = useValue(host.state.focusedUsage)
+  if (!u) return null
+  const num = v => typeof v === 'number' && Number.isFinite(v) && v >= 0
+  const hasCtx = num(u.context_used) && num(u.context_max) && u.context_max > 0
+  const cp = hasCtx ? (num(u.context_percent) ? u.context_percent : (u.context_used / u.context_max) * 100) : null
+  return h('div', { style: box() },
+    h('div', { style: muted() }, 'Текущая сессия · вживую'),
+    num(u.total) ? h('div', { style: { fontSize: 15, fontWeight: 600 } }, full(u.total) + ' токенов') : null,
+    h('div', { style: muted() }, [num(u.input) ? `вх ${short(u.input)}` : null, num(u.output) ? `вых ${short(u.output)}` : null,
+      num(u.calls) ? `запросов ${u.calls}` : null].filter(Boolean).join(' · ')),
+    hasCtx ? h('div', { style: { marginTop: 6 } },
+      h('div', { style: { display: 'flex', justifyContent: 'space-between', fontSize: 12 } },
+        h('span', null, u.context_estimated ? 'Контекст (оценка)' : 'Контекст'), h('strong', null, Math.round(cp) + '%')),
+      h(Bar, { value: cp, color: ctxColor(cp) }),
+      h('div', { style: muted() }, `${full(u.context_used)} из ${full(u.context_max)} токенов`)) : null)
+}
+
+function ModeToggle() {
+  const mode = useValue(modeAtom)
+  return h('div', { style: { display: 'flex', gap: 6, alignItems: 'center' } },
+    h('span', { style: muted() }, 'Показывать:'),
+    h(Tabs, { value: mode, onChange: setMode, items: [['used', 'израсходовано'], ['left', 'осталось']] }))
+}
+
 // ---------- панель ----------
 function Pane({ ctx }) {
   const sid = useValue(host.state.focusedStoredSessionId)
@@ -203,16 +281,19 @@ function Pane({ ctx }) {
     h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' } },
       h('strong', { style: { fontSize: 13 } }, 'Лимиты и расход'),
       h('button', { type: 'button', onClick: () => host.navigate('/usage'), style: { fontSize: 11, background: 'none', border: 0, color: C.accent, cursor: 'pointer' } }, 'Подробнее →')),
+    limits.isFallback ? h('div', { style: muted() }, 'Серверная часть плагина не отвечает — лимиты получены напрямую из Hermes (без прогноза, защиты и истории).') : null,
     limits.isError ? h('div', { style: { color: C.bad } }, 'Бэкенд плагина недоступен. Добавьте usage-meter в plugins.enabled и перезапустите Hermes.')
       : limits.isPending ? h('div', { style: muted() }, 'Загрузка…')
         : h(Fragment, null, h(GuardBar, { ctx, limits: limits.data, onChange: () => limits.refetch() }), h(Alerts, { limits: limits.data }), h(LimitCards, { limits: limits.data, stats: day.data, compact: true }), h(Budgets, { limits: limits.data })),
+    h(LiveSession, null),
     sid && ses.data ? h('div', { style: box() },
       h('div', { style: muted() }, 'Эта сессия (с субагентами)'),
       h('div', { style: { fontSize: 15, fontWeight: 600 } }, full(ses.data.totals.tokens.total) + ' токенов'),
       h('div', { style: muted() }, `вх ${short(ses.data.totals.tokens.input)} · вых ${short(ses.data.totals.tokens.output)} · кэш ${short(ses.data.totals.tokens.cache_read + ses.data.totals.tokens.cache_write)}`),
       h('div', { style: muted() }, `запросов ${ses.data.totals.calls}` + (ses.data.totals.api_rub ? ` · API ${rub(ses.data.totals.api_rub)}` : '')),
       ses.data.providers.filter(p => p.kind === 'subscription' && p.pct_5h != null).map(p =>
-        h('div', { key: p.provider, style: muted() }, `${p.label}: ≈${pct(p.pct_5h)} от 5ч-лимита`))) : null)
+        h('div', { key: p.provider, style: muted() }, `${p.label}: ≈${pct(p.pct_5h)} от 5ч-лимита`))) : null,
+    h(ModeToggle, null))
 }
 
 // ---------- статус-бар ----------
@@ -226,6 +307,17 @@ function chipColor(wins, wk) {
 function Chip({ ctx }) {
   const limits = useLimits(ctx)
   const day = useStats(ctx, 'day', '')
+  const mode = useValue(modeAtom)
+  const nowMs = useNow(30000)
+  const busy = useValue(host.state.busy)
+  const qc = useQueryClient()
+  const [open, setOpen] = useState(false)
+  const prev = useRef({ busy: false, at: 0 })
+  useEffect(() => {  // конец хода — самое время обновить цифры (не чаще раза в 30 с)
+    const p = prev.current
+    if (p.busy && !busy && Date.now() - p.at > 30000) { p.at = Date.now(); qc.invalidateQueries({ queryKey: [ID] }) }
+    p.busy = busy
+  }, [busy])
   const parts = []
   const tip = []
   const alertsKey = (limits.data?.alerts || []).map(a => a.id).join('|') + '#' + (limits.data?.guard?.violations || []).map(v => v.rule).join('|') + (limits.data?.guard?.snoozed ? 's' : '')
@@ -254,13 +346,14 @@ function Chip({ ctx }) {
   }, [alertsKey])
   for (const e of limits.data?.providers ?? []) {
     const short_ = (e.label || e.provider).split(' ')[0].slice(0, 8)
-    const wins = e.snapshot?.windows ?? []
+    const wins = (e.snapshot?.windows ?? []).filter(w => !expired(w, nowMs))
     if (e.kind === 'subscription' && wins.length) {
       const five = wins.find(w => /session/i.test(w.label)) || wins[0]
       const wk = wins.find(w => /week/i.test(w.label))
       const risky = (limits.data?.forecast || []).some(f => f.provider === e.provider && f.run_out_before_reset)
-      parts.push({ text: `${short_} ${Math.round(five.used_percent)}%` + (wk ? `·${Math.round(wk.used_percent)}%` : '') + (risky ? ' ⚠' : ''), color: chipColor(wins, wk) })
-      tip.push(`${e.label}: ` + wins.map(w => `${winName(w.label)} ${Math.round(w.used_percent)}% (сброс ${dur(w.resets_at - Date.now() / 1000)})`).join('; '))
+      const sp = w => Math.round(shownPct(w.used_percent, mode))
+      parts.push({ text: `${short_}${mode === 'left' ? ' ост.' : ''} ${sp(five)}%` + (wk && wk !== five ? `·${sp(wk)}%` : '') + (risky ? ' ⚠' : ''), color: chipColor(wins, wk) })
+      tip.push(`${e.label}: ` + wins.map(w => `${winName(w.label)} ${Math.round(w.used_percent)}% израсходовано (сброс через ${dur(w.resets_at - nowMs / 1000)})`).join('; '))
     } else if (e.kind !== 'subscription') {
       const st = day.data?.providers?.find(p => p.provider === e.provider)
       const r_ = st ? st.rub : 0
@@ -272,10 +365,22 @@ function Chip({ ctx }) {
   if (gd && gd.mode !== 'off') parts.push({ text: gd.snoozed ? '🛡⏸' : gd.violations?.length ? '🛡⛔' : '🛡', color: gd.violations?.length && !gd.snoozed ? C.bad : C.text3 })
   if (limits.isError) return h('span', { style: { fontSize: 11, color: C.text4, padding: '0 6px' } }, 'usage: н/д')
   if (!parts.length) return null
-  return h('button', {
-    type: 'button', title: tip.join('\n') + '\n(клик — полная статистика)', onClick: () => host.navigate('/usage'),
-    style: { display: 'inline-flex', gap: 8, fontSize: 11, padding: '0 6px', background: 'none', border: 0, cursor: 'pointer', color: C.text2 }
+  const trigger = h('button', {
+    type: 'button', title: tip.join('\n') + '\n(клик — подробности)',
+    style: { display: 'inline-flex', gap: 8, fontSize: 11, padding: '0 6px', background: 'none', border: 0, cursor: 'pointer', color: C.text2, height: '100%', alignItems: 'center', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }
   }, parts.map((p, i) => h('span', { key: i, style: { color: p.color } }, p.text)))
+  return h(Popover, { open, onOpenChange: setOpen },
+    h(PopoverTrigger, { asChild: true }, trigger),
+    h(PopoverContent, { side: 'top', align: 'end', sideOffset: 8, style: { width: 380, maxWidth: 'calc(100vw - 24px)', maxHeight: '75vh', overflow: 'auto', padding: 12 } },
+      h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12, color: C.text2 } },
+        limits.isFallback ? h('div', { style: muted() }, 'Серверная часть плагина не отвечает — лимиты напрямую из Hermes.') : null,
+        h(GuardBar, { ctx, limits: limits.data, onChange: () => limits.refetch() }),
+        h(Alerts, { limits: limits.data }),
+        h(LimitCards, { limits: limits.data, stats: day.data, compact: true }),
+        h(Budgets, { limits: limits.data }),
+        h(LiveSession, null),
+        h(ModeToggle, null),
+        h('button', { type: 'button', style: { ...btn, alignSelf: 'flex-start' }, onClick: () => { setOpen(false); host.navigate('/usage') } }, 'Полная статистика →'))))
 }
 
 // ---------- график ----------
@@ -589,6 +694,8 @@ function Page({ ctx }) {
 export default {
   id: ID, name: 'Usage Meter',
   register(ctx) {
+    _ctx = ctx
+    try { const m = ctx.storage.get('mode', 'used'); if (m === 'used' || m === 'left') modeAtom.set(m) } catch (e) { /* ignore */ }
     ctx.registerMany([
       { id: 'pane', area: 'panes', title: 'Лимиты', data: { placement: 'right', width: '300px' }, render: () => h(Pane, { ctx }) },
       { id: 'chip', area: STATUSBAR_AREAS.right, order: 110, render: () => h(Chip, { ctx }) },
@@ -597,4 +704,9 @@ export default {
       { id: 'open', area: PALETTE_AREA, data: { id: 'usage-meter.open', label: 'Открыть расход и лимиты', keywords: ['limits', 'usage', 'лимиты', 'расход', 'токены'], run: () => host.navigate('/usage') } }
     ])
   }
+}
+
+// Для автотестов (node --test): чистые функции без React/SDK
+if (typeof globalThis !== 'undefined' && globalThis.__UM_TEST__) {
+  globalThis.__UM_TEST__.fns = { weekColor, chipColor, rpcLimits, expired, shownPct, dur, short, rub, winName, C }
 }
