@@ -211,6 +211,62 @@ class NewFeatureTests(Base):
 
 
 class ProviderBackoffTests(Base):
+    def test_codex_real_hermes_fetch_and_dashboard(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from agent import account_usage
+        from agent.credential_pool import PooledCredential
+        entries = [PooledCredential.from_dict('openai-codex', {'id': 'one', 'label': 'openai-codex-oauth-2', 'access_token': 'token-one', 'priority': 0}),
+                   PooledCredential.from_dict('openai-codex', {'id': 'two', 'label': 'openai-codex-oauth-1', 'access_token': 'token-two', 'priority': 1})]
+        def fake_json(url, headers, *, timeout):
+            value = 17 if headers['Authorization'].endswith('token-one') else 73
+            return {'rate_limit': {'primary_window': {'used_percent': value}}}
+        self.c.candidate_providers = lambda: ['openai-codex']
+        self.c._codex_entries = lambda: entries
+        self.c._limits_cache.update(ts=0, data=None)
+        with patch.object(account_usage, '_get_json', side_effect=fake_json), \
+             patch.object(account_usage, 'resolve_codex_runtime_credentials', side_effect=AssertionError('rotation')):
+            result = self.c.get_limits(force=True)
+        self.assertEqual([x['snapshot']['windows'][0]['used_percent'] for x in result['providers']], [17, 73])
+        self.assertEqual([x['account_number'] for x in result['providers']], [2, 1])
+        spec = importlib.util.spec_from_file_location('usage_meter_api_test', CORE.parent / 'dashboard/plugin_api.py')
+        api = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(api)
+        with patch.object(api, '_core', return_value=SimpleNamespace(limits_full=lambda refresh: result)):
+            self.assertEqual(api.limits()['providers'], result['providers'])
+
+    def test_codex_pool_distinct_stable_and_failure(self):
+        from types import ModuleType, SimpleNamespace
+        from unittest.mock import patch
+        from datetime import datetime, timezone
+        account = ModuleType("agent.account_usage")
+        cache = ModuleType("agent.account_usage_cache")
+        auth = ModuleType("hermes_cli.auth_codex")
+        cache._identity_id_for = lambda provider, entry: entry.id
+        auth._codex_pool_route_base_url = lambda url: url
+        calls = []
+        def fetch(provider, **kw):
+            calls.append(kw)
+            if kw['api_key'] == 'bad':
+                return None
+            w = SimpleNamespace(label='Session', used_percent=23, reset_at=None, detail=None)
+            return SimpleNamespace(windows=[w], fetched_at=datetime.now(timezone.utc), details=[])
+        account.fetch_account_usage = fetch
+        entries = [SimpleNamespace(id='a', runtime_api_key='good', runtime_base_url='route'),
+                   SimpleNamespace(id='b', runtime_api_key='bad', runtime_base_url='route')]
+        with patch.dict(sys.modules, {'agent.account_usage': account, 'agent.account_usage_cache': cache,
+                                      'hermes_cli.auth_codex': auth}):
+            first = self.c._codex_pool_limits(entries)
+            second = self.c._codex_pool_limits(entries[::-1])
+        self.assertEqual([x['account_number'] for x in first], [1, 2])
+        self.assertEqual([x['account_number'] for x in second], [2, 1])
+        self.assertEqual(first[0]['snapshot']['windows'][0]['used_percent'], 23)
+        self.assertIsNone(first[1]['snapshot'])
+        self.assertEqual(first[1]['fetch_state']['fail'], 1)
+        self.assertTrue(all(c['read_only'] for c in calls))
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn('good', self.c._prov_state_path().read_text())
+
     def test_failure_backs_off_and_keeps_last_snapshot(self):
         calls = []
         good = {"provider": "anthropic", "windows": [{"label": "x", "used_percent": 5.0}], "fetched_at": time.time()}

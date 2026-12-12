@@ -341,6 +341,73 @@ def _ser_snapshot(provider: str, snap: Any) -> dict:
             "fetched_at": snap.fetched_at.timestamp() if getattr(snap, "fetched_at", None) else now}
 
 
+def _codex_entries():
+    """Читаем сохранённый пул без load_pool: тот может изменять auth store."""
+    from agent.credential_pool import PooledCredential
+    from hermes_cli.auth import read_credential_pool
+    raw = read_credential_pool("openai-codex")
+    return sorted((PooledCredential.from_dict("openai-codex", r) for r in raw),
+                  key=lambda e: e.priority)
+
+
+def _codex_pool_limits(entries):
+    """Независимые read-only снимки. В хранилище плагина нет токенов или identity."""
+    import hashlib
+    from agent.account_usage import fetch_account_usage
+    from agent.account_usage_cache import _identity_id_for
+    from hermes_cli.auth_codex import _codex_pool_route_base_url
+
+    state = _load_prov_state()
+    numbers = state.get("_codex_numbers", {})
+    seen, out = set(), []
+    for entry in entries:
+        identity = _identity_id_for("openai-codex", entry)
+        route = _codex_pool_route_base_url(entry.runtime_base_url)
+        key = hashlib.sha256((str(route) + "\0" + str(identity)).encode()).hexdigest()
+        if key in seen:
+            continue
+        seen.add(key)
+        if key not in numbers:
+            import re
+            match = re.fullmatch(r"openai-codex-oauth-([1-9][0-9]{0,5})", getattr(entry, "label", "") or "")
+            preferred = int(match[1]) if match else None
+            numbers[key] = preferred if preferred and preferred not in numbers.values() else max(numbers.values(), default=0) + 1
+        number = numbers[key]
+        slot = "openai-codex:" + key
+        st = state.get(slot, {})
+        now = time.time()
+        snap = st.get("snap")
+        if now >= st.get("next", 0):
+            try:
+                token = entry.runtime_api_key
+                result = fetch_account_usage("openai-codex", api_key=token, base_url=route,
+                                             read_only=True, identity_id=identity) if token else None
+                fresh = _ser_snapshot(slot, result) if result else None
+            except Exception:
+                fresh = None
+            if fresh and fresh.get("windows"):
+                snap = fresh
+                st = {"snap": snap, "fail": 0, "next": now + MIN_PROVIDER_INTERVAL}
+            else:
+                fail = st.get("fail", 0) + 1
+                st = {"snap": snap, "fail": fail, "next": now + min(MAX_BACKOFF, 60 * 2 ** fail)}
+            state[slot] = st
+        if snap and now - snap.get("fetched_at", 0) >= SNAP_MAX_AGE:
+            snap = None
+        out.append({"provider": slot, "base_provider": "openai-codex", "account_number": number,
+                    "label": f"ChatGPT · аккаунт {number}", "kind": "subscription", "snapshot": snap,
+                    "stale": bool(snap and (st.get("fail") or now - snap.get("fetched_at", now) > 300)),
+                    "fetch_state": {"fail": st["fail"], "retry_in": max(0, st.get("next", 0) - now)} if st.get("fail") else None})
+    state["_codex_numbers"] = numbers
+    try:
+        tmp = _prov_state_path().with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(state), "utf-8")
+        tmp.replace(_prov_state_path())
+    except Exception:
+        log.debug("usage-meter: pool state write failed")
+    return out
+
+
 def _fetch_one(provider: str) -> Optional[dict]:
     try:
         from agent.account_usage import fetch_account_usage
@@ -539,9 +606,19 @@ def get_limits(force: bool = False) -> dict:
             _limits_cache.update(ts=sh["fetched_at"], data=sh)
             return sh
         provs = candidate_providers()
+        codex_entries = []
+        codex_pool_error = False
+        if "openai-codex" in provs:
+            try:
+                codex_entries = _codex_entries()
+            except Exception:
+                log.debug("usage-meter: Codex pool unavailable")
+                codex_pool_error = True
+        multi_codex = len(codex_entries) > 1
         results: dict[str, Optional[dict]] = {}
         ex = ThreadPoolExecutor(max_workers=max(1, min(8, len(provs))))
-        futs = {p: ex.submit(_fetch_cached, p) for p in provs}
+        futs = {p: ex.submit(_fetch_cached, p) for p in provs
+                if not (p == "openai-codex" and (multi_codex or codex_pool_error))}
         deadline = time.time() + 14
         for p, f in futs.items():
             try:
@@ -560,6 +637,20 @@ def get_limits(force: bool = False) -> dict:
         now = time.time()
         out = []
         for p in provs:
+            if p == "openai-codex" and codex_pool_error:
+                out.append({"provider": p, "label": "ChatGPT", "kind": "subscription",
+                            "snapshot": None, "stale": False,
+                            "fetch_state": {"fail": 1, "retry_in": 0}})
+                continue
+            if p == "openai-codex" and multi_codex:
+                try:
+                    out.extend(_codex_pool_limits(codex_entries))
+                except Exception:
+                    log.debug("usage-meter: Codex pool fetch unavailable")
+                    out.append({"provider": p, "label": "ChatGPT", "kind": "subscription",
+                                "snapshot": None, "stale": False})
+                kinds[p] = "subscription"
+                continue
             snap = results.get(p)
             stale = bool(snap and now - snap.get("fetched_at", now) > 300)  # сбой/пауза: показываем последний удачный
             has_windows = bool(snap and snap["windows"])
@@ -750,7 +841,7 @@ def collect(range_name: str, session_id: Optional[str] = None, _shift: bool = Fa
     now = time.time()
     fx = get_fx()
     limits = get_limits()
-    kind_of = {e["provider"]: e["kind"] for e in limits["providers"]}
+    kind_of = {e.get("base_provider", e["provider"]): e["kind"] for e in limits["providers"]}
     snap_of = {e["provider"]: e["snapshot"] for e in limits["providers"]}
 
     today0 = datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()

@@ -72,7 +72,8 @@ test('rpcLimits: пул аккаунтов не усредняется', () => {
     { label: 'A', windows: [{ label: 'Weekly', used_percent: 10 }] },
     { label: 'B', windows: [{ label: 'Weekly', used_percent: 90 }] }] } }] }
   const r = F.rpcLimits(cat, now)
-  assert.deepEqual(r.providers.map(p => p.label), ['ChatGPT · A', 'ChatGPT · B'])
+  assert.deepEqual(r.providers.map(p => p.label), ['ChatGPT · аккаунт 1', 'ChatGPT · аккаунт 2'])
+  assert.deepEqual(r.providers.map(p => p.snapshot.windows[0].used_percent), [10, 90])
 })
 
 test('форматирование', () => {

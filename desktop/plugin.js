@@ -80,6 +80,7 @@ function useNow(ms = 30000) {
 const expired = (w, nowMs = Date.now()) => Boolean(w?.resets_at && w.resets_at * 1000 < nowMs - 30000)
 
 // Лимиты из самого Hermes (RPC model.options): работают без серверной части плагина; поддерживает пулы аккаунтов
+const rpcAccountNumbers = new Map()
 function rpcLimits(catalog, nowSec = Date.now() / 1000) {
   const out = []
   for (const p of catalog?.providers || []) {
@@ -87,13 +88,18 @@ function rpcLimits(catalog, nowSec = Date.now() / 1000) {
     if (!u) continue
     const base = p.name || p.label || p.slug
     const groups = u.accounts?.length
-      ? u.accounts.map(a => ({ id: p.slug + ':' + (a.id || a.label), label: `${base} · ${a.label || a.id}`, windows: a.windows }))
+      ? u.accounts.map((a, i) => {
+        const id = p.slug + ':' + (a.id || a.label || i)
+        if (p.slug === 'openai-codex' && !rpcAccountNumbers.has(id)) rpcAccountNumbers.set(id, rpcAccountNumbers.size + 1)
+        const n = p.slug === 'openai-codex' ? rpcAccountNumbers.get(id) : null
+        return { id, label: n ? `${base} · аккаунт ${n}` : `${base} · ${a.label || a.id}`, windows: a.windows, accountNumber: n }
+      })
       : [{ id: p.slug, label: base, windows: u.windows }]
     for (const g of groups) {
       const wins = (g.windows || [])
         .filter(w => (!w.scope || w.scope === 'account') && typeof w.used_percent === 'number' && w.used_percent >= 0 && w.used_percent <= 100)
         .map(w => { const ra = w.resets_at ? Date.parse(w.resets_at) / 1000 : null; return { label: w.label, used_percent: w.used_percent, resets_at: Number.isFinite(ra) ? ra : null, resets_in: Number.isFinite(ra) ? ra - nowSec : null, detail: null } })
-      if (wins.length) out.push({ provider: g.id, label: g.label, kind: 'subscription', stale: false, snapshot: { windows: wins, plan: null, details: [], fetched_at: nowSec } })
+      if (wins.length || g.accountNumber) out.push({ provider: g.id, label: g.label, account_number: g.accountNumber, kind: 'subscription', stale: false, snapshot: { windows: wins, plan: null, details: [], fetched_at: nowSec } })
     }
   }
   return { fetched_at: nowSec, providers: out, source: 'rpc', forecast: [], alerts: [], budgets: {}, guard: null, settings: null }
@@ -399,7 +405,7 @@ function Chip({ ctx }) {
     if (changed) ctx.storage.set('notified', seen)
   }, [alertsKey])
   for (const e of limits.data?.providers ?? []) {
-    const short_ = (e.label || e.provider).split(' ')[0].slice(0, 8)
+    const short_ = (e.label || e.provider).split(' ')[0].slice(0, 8) + (e.account_number ? ` ${e.account_number}` : '')
     const wins = (e.snapshot?.windows ?? []).filter(w => !expired(w, nowMs))
     if (e.kind === 'subscription' && wins.length) {
       const five = wins.find(w => /session/i.test(w.label)) || wins[0]
@@ -412,6 +418,9 @@ function Chip({ ctx }) {
         return `${winName(w.label)} ${Math.round(w.used_percent)}% израсходовано (сброс через ${dur(w.resets_at - nowMs / 1000)})` +
           (f ? `, темп ${f.rate_per_hour.toFixed(1)}%/ч → к сбросу ≈${Math.min(100, Math.round(f.projected_at_reset))}%` : '')
       }).join('; '))
+    } else if (e.kind === 'subscription' && e.account_number) {
+      parts.push({ text: `${short_} н/д`, color: C.text3 })
+      tip.push(`${e.label}: нет данных о лимитах`)
     } else if (e.kind !== 'subscription') {
       const st = day.data?.providers?.find(p => p.provider === e.provider)
       const r_ = st ? st.rub : 0
